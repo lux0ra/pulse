@@ -341,8 +341,9 @@ func NewNonce() string {
 	return hex.EncodeToString(b[:])
 }
 
-// StripANSI removes ANSI escape sequences (CSI/OSC) and unsafe terminal control chars
-// while preserving newlines and tabs.
+// StripANSI removes ANSI escape sequences (CSI/OSC), unsafe terminal control chars,
+// and invisible Unicode format characters (soft hyphen, zero-width spaces, bidi overrides)
+// that break terminal column width calculations or hide prompt-injection payloads.
 func StripANSI(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -377,14 +378,38 @@ func StripANSI(s string) string {
 			}
 			continue
 		}
-		// Strip other C0 control characters except \n, \r, \t
-		if c < 0x20 && c != '\n' && c != '\t' && c != '\r' {
+		// Strip other C0 control characters except \n and \t (also drop \r to avoid terminal overwrites).
+		if c < 0x20 && c != '\n' && c != '\t' {
 			continue
 		}
 		if c == 0x7f {
 			continue
 		}
 		b.WriteByte(c)
+	}
+	return sanitizeInvisibleUnicode(b.String())
+}
+
+func sanitizeInvisibleUnicode(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == 0x00AD, // soft hyphen (breaks Ghostty/Terminal width sync!)
+			(r >= 0x200B && r <= 0x200F), // zero-width space / joiners / LRM / RLM
+			(r >= 0x202A && r <= 0x202E), // bidi overrides (Trojan Source / injection)
+			(r >= 0x2060 && r <= 0x206F), // word joiner / invisible operators
+			r == 0xFEFF:                  // BOM
+			continue
+		case r == 0x00A0: // NBSP -> regular space
+			b.WriteByte(' ')
+		case r == 0x2011: // non-breaking hyphen -> ASCII hyphen
+			b.WriteByte('-')
+		case r == 0x2028 || r == 0x2029: // line/paragraph separator -> newline
+			b.WriteByte('\n')
+		default:
+			b.WriteRune(r)
+		}
 	}
 	return b.String()
 }

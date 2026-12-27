@@ -285,6 +285,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.store != nil {
 				m.stats = m.store.ReadStats()
 			}
+			if m.vpReady {
+				m.viewport.GotoTop()
+			}
 		}
 		m.resizeLayout()
 		m.syncViewport()
@@ -365,13 +368,13 @@ func (m *model) resizeLayout() {
 	m.bodyInput.Width = m.width - 18
 	m.pickInput.Width = m.width - 20
 
-	vpW := m.width - 6
+	vpW := m.width - 8
 	if m.view != viewSend {
 		leftW := m.width / 3
 		if leftW < 28 {
 			leftW = 28
 		}
-		vpW = m.width - leftW - 7
+		vpW = m.width - leftW - 9
 	}
 	if vpW < 20 {
 		vpW = 20
@@ -970,7 +973,7 @@ func (m *model) sendRequestCmd() tea.Cmd {
 		return requestDoneMsg{
 			meta:     res.Meta,
 			analysis: analysis,
-			raw:      prettyPreview(redactor.RedactString(rawBuf.String())),
+			raw:      prettyPreview(security.StripANSI(redactor.RedactString(rawBuf.String()))),
 			diffText: diffText,
 		}
 	}
@@ -1032,7 +1035,7 @@ func (m *model) inspectRefCmd(ref, pickExpr string) tea.Cmd {
 		return inspectDoneMsg{
 			meta:     meta,
 			analysis: a,
-			raw:      prettyPreview(rawBuf.String()),
+			raw:      prettyPreview(security.StripANSI(rawBuf.String())),
 			diffText: diffText,
 			pickOut:  pickOut,
 		}
@@ -1113,8 +1116,7 @@ func (m *model) syncViewport() {
 			b.WriteString(m.theme.muted.Render("Send at least 2 requests to compare changes."))
 		}
 	}
-	// Hard-wrap content to viewport width so long lines (e.g. CSP headers) never cause
-	// hidden terminal soft-wraps that overflow AltScreen height and corrupt Bubble Tea diffs.
+	// Hard-wrap content to viewport width so no line ever soft-wraps inside the terminal.
 	vpContent := b.String()
 	if m.viewport.Width > 4 {
 		vpContent = lipgloss.NewStyle().Width(m.viewport.Width).Render(vpContent)

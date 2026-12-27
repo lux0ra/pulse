@@ -88,20 +88,28 @@ func TestTUILongResponseHeadersNeverOverflowHeightOrWidth(t *testing.T) {
 			Headers: []shrink.HeaderKV{
 				{Key: "content-security-policy", Value: strings.Repeat("default-src 'self' https://*.apple.com; ", 14)},
 			},
-			Text: "title: Apple (Deutschland)\n" + strings.Repeat("Long line of content without spaces "+strings.Repeat("x", 140)+"\n", 30),
+			Text: "title: Apple (Deutschland)\nDie weltbeste Aktive Geräusch\u00ADunterdrückung bei In\u2011Ear Kopf\u00ADhörern.\n" + strings.Repeat("Long line of content without spaces "+strings.Repeat("x", 140)+"\n", 30),
 		},
 		raw: "<html>...</html>",
 	})
 	m = updated.(model)
 
-	out := m.View()
-	lines := strings.Split(out, "\n")
-	if len(lines) > h {
-		t.Fatalf("View() exceeded terminal height %d: got %d lines (would corrupt AltScreen!)", h, len(lines))
-	}
-	for i, line := range lines {
-		if lw := lipgloss.Width(line); lw > w {
-			t.Fatalf("line %d exceeded terminal width %d: got %d", i+1, w, lw)
+	// Scroll down 5 times via mouse wheel and verify zero invisible chars & zero height/width overflow.
+	for i := 0; i < 5; i++ {
+		updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+		m = updated.(model)
+		out := m.View()
+		if strings.ContainsRune(out, '\u00AD') {
+			t.Fatalf("soft hyphen leaked into TUI View() and would break terminal width sync")
+		}
+		lines := strings.Split(out, "\n")
+		if len(lines) > h {
+			t.Fatalf("scroll step %d: View() exceeded terminal height %d: got %d lines", i+1, h, len(lines))
+		}
+		for ln, line := range lines {
+			if lw := lipgloss.Width(line); lw > w {
+				t.Fatalf("scroll step %d: line %d exceeded terminal width %d: got %d", i+1, ln+1, w, lw)
+			}
 		}
 	}
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.5 — 2026-12-27
+
+- **Fix TUI scroll corruption on HTML pages with invisible Unicode (e.g. `apple.com`):** `security.StripANSI` now strips soft hyphens (`U+00AD`), zero-width spaces (`U+200B..200F`), bidi overrides, and `\r`, and normalizes NBSP/non-breaking hyphens; TUI viewport also keeps a 2-column safety margin and resets scroll position on new responses.
+
 ## v1.0.4 — 2026-12-27
 
 - **Fix TUI AltScreen scroll/duplication bug:** hard-wrap viewport content to viewport width, strictly clamp rendered frame height and line widths to terminal dimensions, and filter `Summary` tab headers to signal-only (while keeping all headers on the `Headers` tab).
