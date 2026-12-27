@@ -119,17 +119,18 @@ func TestSemanticDiff(t *testing.T) {
 
 func TestFilterHeadersSignalOnly(t *testing.T) {
 	h := http.Header{
-		"Cf-Ray":                      []string{"12345-FRA"},
-		"X-Amz-Request-Id":            []string{"abc"},
-		"Server":                      []string{"cloudflare"},
-		"X-Ratelimit-Remaining":       []string{"42"},
-		"Location":                    []string{"/v2/items"},
-		"Access-Control-Allow-Origin": []string{"*"},
-		"Etag":                        []string{`"v1"`},
+		"Cf-Ray":                        []string{"12345-FRA"},
+		"X-Amz-Request-Id":              []string{"abc"},
+		"Server":                        []string{"cloudflare"},
+		"X-Ratelimit-Remaining":         []string{"42"},
+		"X-Ratelimit-Limit":             []string{"60"},
+		"Location":                      []string{"/v2/items"},
+		"Access-Control-Allow-Origin":   []string{"*"},
+		"Access-Control-Expose-Headers": []string{"ETag, Link, Location, X-GitHub-Request-Id"},
 	}
 	kept, omitted := FilterHeaders(h, HeadersSignal)
-	if len(kept) != 4 || omitted != 3 {
-		t.Fatalf("expected 4 kept / 3 omitted, got %d / %d (%+v)", len(kept), omitted, kept)
+	if len(kept) != 3 || omitted != 5 {
+		t.Fatalf("expected 3 kept / 5 omitted, got %d / %d (%+v)", len(kept), omitted, kept)
 	}
 }
 

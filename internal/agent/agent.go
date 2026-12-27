@@ -109,15 +109,25 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 			Text: "pick: " + security.StripANSI(a.Picked),
 		})
 	}
-	if a.Schema != "" {
+	// For small complete JSON responses (no folded arrays or omitted keys), sample already
+	// contains 100% of keys and values — omit redundant schema line to avoid duplicating small payloads!
+	omitRedundantSchema := a.Schema != "" && a.Sample != "" && meta.BodySize > 0 && meta.BodySize <= 700 &&
+		!strings.Contains(a.Sample, "...+") && !strings.Contains(a.Sample, "_keys}")
+	if a.Schema != "" && !omitRedundantSchema {
 		bodySections = append(bodySections, shrink.BudgetSection{
 			Text: "schema: " + security.StripANSI(a.Schema),
 		})
 	}
 	if a.Sample != "" {
-		bodySections = append(bodySections, shrink.BudgetSection{
-			Text: "sample: " + security.StripANSI(a.Sample),
-		})
+		if omitRedundantSchema {
+			bodySections = append(bodySections, shrink.BudgetSection{
+				Text: security.StripANSI(a.Sample),
+			})
+		} else {
+			bodySections = append(bodySections, shrink.BudgetSection{
+				Text: "sample: " + security.StripANSI(a.Sample),
+			})
+		}
 	}
 	if a.Text != "" {
 		bodySections = append(bodySections, shrink.BudgetSection{

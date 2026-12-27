@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.6 — 2026-12-27
+
+- **Token efficiency on small responses:**
+  - Omit redundant `schema:` line (and `sample:` label) on small complete JSON responses (≤ 700 B with no folded arrays or omitted keys) where `sample` already contains 100% of fields and values.
+  - Tighten default signal header whitelist: drop noisy `access-control-expose-headers`, `etag`, and redundant `x-ratelimit-*` headers while keeping `x-ratelimit-remaining`, `access-control-allow-origin`, `location`, `retry-after`, `www-authenticate`, `allow`, `link`, `set-cookie`, and cap any single signal header value to 80 chars (`--headers=all` still shows everything).
+
 ## v1.0.5 — 2026-12-27
 
 - **Fix TUI scroll corruption on HTML pages with invisible Unicode (e.g. `apple.com`):** `security.StripANSI` now strips soft hyphens (`U+00AD`), zero-width spaces (`U+200B..200F`), bidi overrides, and `\r`, and normalizes NBSP/non-breaking hyphens; TUI viewport also keeps a 2-column safety margin and resets scroll position on new responses.

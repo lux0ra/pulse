@@ -21,30 +21,25 @@ type HeaderKV struct {
 	Value string `json:"value"`
 }
 
-var signalHeaderPrefixes = []string{
-	"x-ratelimit-",
-	"ratelimit-",
-	"x-request-id",
-	"x-correlation-id",
-	"x-trace-id",
-	"access-control-",
-}
+const maxSignalHeaderValLen = 80
 
 var signalHeaderExact = map[string]bool{
-	"location":            true,
-	"retry-after":         true,
-	"www-authenticate":    true,
-	"allow":               true,
-	"link":                true,
-	"etag":                true,
-	"content-disposition": true,
-	"deprecation":         true,
-	"sunset":              true,
-	"x-total-count":       true,
-	"x-next-page":         true,
-	"x-next-cursor":       true,
-	"x-error-code":        true,
-	"set-cookie":          true, // already redacted to [REDACTED], signals cookie presence
+	"location":                    true,
+	"retry-after":                 true,
+	"www-authenticate":            true,
+	"allow":                       true,
+	"link":                        true,
+	"content-disposition":         true,
+	"deprecation":                 true,
+	"sunset":                      true,
+	"x-ratelimit-remaining":       true,
+	"ratelimit-remaining":         true,
+	"access-control-allow-origin": true,
+	"x-total-count":               true,
+	"x-next-page":                 true,
+	"x-next-cursor":               true,
+	"x-error-code":                true,
+	"set-cookie":                  true, // already redacted to [REDACTED], signals cookie presence
 }
 
 // FilterHeaders returns sorted headers according to mode and the count of omitted headers.
@@ -63,7 +58,14 @@ func FilterHeaders(h http.Header, mode HeaderMode) ([]HeaderKV, int) {
 	for _, k := range keys {
 		lk := strings.ToLower(k)
 		val := strings.Join(h[k], ", ")
-		if mode == HeadersAll || isSignalHeader(lk, val) {
+		if mode == HeadersAll {
+			kept = append(kept, HeaderKV{Key: lk, Value: val})
+			continue
+		}
+		if isSignalHeader(lk, val) {
+			if len(val) > maxSignalHeaderValLen {
+				val = safeUTF8Slice(val, maxSignalHeaderValLen-3) + "..."
+			}
 			kept = append(kept, HeaderKV{Key: lk, Value: val})
 		} else {
 			omitted++
@@ -76,12 +78,6 @@ func isSignalHeader(lowerKey, val string) bool {
 	if signalHeaderExact[lowerKey] {
 		return true
 	}
-	for _, p := range signalHeaderPrefixes {
-		if strings.HasPrefix(lowerKey, p) {
-			return true
-		}
-	}
-	// Surface cache-control only if non-trivial (e.g. max-age or no-store on debugging).
 	if lowerKey == "cache-control" && strings.Contains(strings.ToLower(val), "no-store") {
 		return true
 	}
