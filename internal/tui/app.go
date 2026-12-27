@@ -377,15 +377,15 @@ func (m *model) resizeLayout() {
 		vpW = 20
 	}
 
-	overhead := 16 // top bar + divider + request bar + resp top pad + header + waterfall + gap + tabs + hr + footer
+	overhead := 16 // top bar + divider + request bar(3) + card borders(2) + pad+hdr+wf+gap+tabs+hr(6) + footer + safety
 	if m.view == viewSend && m.showExtras {
 		overhead += 4
 	}
 	if m.view == viewSend && m.showFilter {
-		overhead += 2
+		overhead += 3
 	}
 	if m.view != viewSend {
-		overhead = 10
+		overhead = 11
 	}
 	vpH := m.height - overhead
 	if vpH < 5 {
@@ -1083,8 +1083,10 @@ func (m *model) syncViewport() {
 	}
 
 	switch m.respMode {
-	case 0: // Summary
-		summary := agent.FormatResponse(m.curMeta, m.curAnalysis, agent.FormatOptions{MaxTokens: 500})
+	case 0: // Summary (true agent view with signal-only headers)
+		sumAnalysis := *m.curAnalysis
+		sumAnalysis.Headers, sumAnalysis.OmittedHdr = shrink.FilterHeaders(m.curMeta.Headers, shrink.HeadersSignal)
+		summary := agent.FormatResponse(m.curMeta, &sumAnalysis, agent.FormatOptions{MaxTokens: 500})
 		b.WriteString(summary)
 	case 1: // Schema
 		if m.curAnalysis.Schema != "" {
@@ -1111,7 +1113,13 @@ func (m *model) syncViewport() {
 			b.WriteString(m.theme.muted.Render("Send at least 2 requests to compare changes."))
 		}
 	}
-	m.viewport.SetContent(b.String())
+	// Hard-wrap content to viewport width so long lines (e.g. CSP headers) never cause
+	// hidden terminal soft-wraps that overflow AltScreen height and corrupt Bubble Tea diffs.
+	vpContent := b.String()
+	if m.viewport.Width > 4 {
+		vpContent = lipgloss.NewStyle().Width(m.viewport.Width).Render(vpContent)
+	}
+	m.viewport.SetContent(vpContent)
 }
 
 func (m model) styleDiff(s string) string {
@@ -1143,34 +1151,54 @@ func (m model) View() string {
 
 	topBar := m.viewTopBar(w)
 	divider := m.theme.hr(w)
+	footer := m.viewFooter(w)
+
+	// Exact line budget for mainBody so the entire rendered frame NEVER exceeds terminal height h.
+	headerLines := lipgloss.Height(topBar) + lipgloss.Height(divider)
+	footerLines := lipgloss.Height(footer)
+	bodyH := h - headerLines - footerLines
+	if bodyH < 6 {
+		bodyH = 6
+	}
 
 	var mainBody string
 	if m.showPalette {
-		mainBody = m.viewPaletteOverlay(w, h-5)
+		mainBody = m.viewPaletteOverlay(w, bodyH)
 	} else if m.showEnvModal {
-		mainBody = m.viewEnvOverlay(w, h-5)
+		mainBody = m.viewEnvOverlay(w, bodyH)
 	} else {
 		switch m.view {
 		case viewSend:
-			mainBody = m.viewSendScreen(w, h-5)
+			mainBody = m.viewSendScreen(w, bodyH)
 		case viewTests:
-			mainBody = m.viewTestsScreen(w, h-5)
+			mainBody = m.viewTestsScreen(w, bodyH)
 		case viewHistory:
-			mainBody = m.viewHistoryScreen(w, h-5)
+			mainBody = m.viewHistoryScreen(w, bodyH)
 		case viewMCP:
-			mainBody = m.viewMCPScreen(w, h-5)
+			mainBody = m.viewMCPScreen(w, bodyH)
 		}
 	}
 
-	footer := m.viewFooter(w)
-
-	screen := lipgloss.JoinVertical(lipgloss.Left, topBar, divider, mainBody)
-	usedH := lipgloss.Height(screen)
-	footH := lipgloss.Height(footer)
-	if pad := h - usedH - footH; pad > 0 {
-		screen += strings.Repeat("\n", pad)
+	// Clamp mainBody strictly to bodyH lines and width w to prevent any AltScreen scroll glitch.
+	mainBody = clampLines(mainBody, bodyH, w)
+	if curH := lipgloss.Height(mainBody); curH < bodyH {
+		mainBody += strings.Repeat("\n", bodyH-curH)
 	}
-	return screen + "\n" + footer
+
+	return topBar + "\n" + divider + "\n" + mainBody + "\n" + footer
+}
+
+func clampLines(s string, maxH, maxW int) string {
+	lines := strings.Split(s, "\n")
+	if len(lines) > maxH && maxH > 0 {
+		lines = lines[:maxH]
+	}
+	for i, l := range lines {
+		if lipgloss.Width(l) > maxW && maxW > 0 {
+			lines[i] = lipgloss.NewStyle().MaxWidth(maxW).Render(l)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m model) viewTopBar(w int) string {

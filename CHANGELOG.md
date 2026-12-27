@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.4 — 2026-12-27
+
+- **Fix TUI AltScreen scroll/duplication bug:** hard-wrap viewport content to viewport width, strictly clamp rendered frame height and line widths to terminal dimensions, and filter `Summary` tab headers to signal-only (while keeping all headers on the `Headers` tab).
+
 ## v1.0.3 — 2026-12-27
 
 - **Built-in self-updater (`pulse update` / `pulse upgrade`):** checks GitHub Releases, verifies SHA-256 against `checksums.txt`, and atomically replaces the binary on macOS, Linux, and Windows (supports `--check` and `--force`).

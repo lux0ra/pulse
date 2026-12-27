@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/lux0ra/pulse/internal/shrink"
 	"github.com/lux0ra/pulse/internal/store"
 )
 
@@ -61,5 +62,46 @@ func TestTUIAllViewsAndWelcomeArtRenderCleanly(t *testing.T) {
 	}
 	if hl := highlightJSON(`{"ok":true,"n":42}`); !strings.Contains(hl, "true") || !strings.Contains(hl, "42") {
 		t.Fatalf("unexpected highlightJSON output: %q", hl)
+	}
+}
+
+func TestTUILongResponseHeadersNeverOverflowHeightOrWidth(t *testing.T) {
+	m := newModel("1.0.4-test")
+	const w, h = 100, 26
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+	m = updated.(model)
+
+	// Simulate an apple.com-like response with a 500-char Content-Security-Policy header.
+	updated, _ = m.Update(requestDoneMsg{
+		meta: store.EntryMeta{
+			ID:          "r_1adb1e",
+			Method:      "GET",
+			URL:         "https://apple.com",
+			StatusCode:  200,
+			Status:      "200 OK",
+			ContentType: "text/html",
+			BodySize:    225000,
+			Timings:     store.Timings{DNSMs: 33, ConnectMs: 60, TLSMs: 438, TTFBMs: 806, TotalMs: 844},
+		},
+		analysis: &shrink.Analysis{
+			Kind: "html",
+			Headers: []shrink.HeaderKV{
+				{Key: "content-security-policy", Value: strings.Repeat("default-src 'self' https://*.apple.com; ", 14)},
+			},
+			Text: "title: Apple (Deutschland)\n" + strings.Repeat("Long line of content without spaces "+strings.Repeat("x", 140)+"\n", 30),
+		},
+		raw: "<html>...</html>",
+	})
+	m = updated.(model)
+
+	out := m.View()
+	lines := strings.Split(out, "\n")
+	if len(lines) > h {
+		t.Fatalf("View() exceeded terminal height %d: got %d lines (would corrupt AltScreen!)", h, len(lines))
+	}
+	for i, line := range lines {
+		if lw := lipgloss.Width(line); lw > w {
+			t.Fatalf("line %d exceeded terminal width %d: got %d", i+1, w, lw)
+		}
 	}
 }
