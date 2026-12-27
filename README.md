@@ -76,9 +76,6 @@ Install Pulse (https://github.com/lux0ra/pulse) and connect it to yourself as an
 # macOS / Linux (quick script)
 curl -fsSL https://raw.githubusercontent.com/lux0ra/pulse/main/install.sh | sh
 
-# Homebrew
-brew install lux0ra/tap/pulse
-
 # Go
 go install github.com/lux0ra/pulse/cmd/pulse@latest
 ```

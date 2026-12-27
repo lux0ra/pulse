@@ -76,9 +76,6 @@
 # macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/lux0ra/pulse/main/install.sh | sh
 
-# Homebrew
-brew install lux0ra/tap/pulse
-
 # Через Go
 go install github.com/lux0ra/pulse/cmd/pulse@latest
 ```

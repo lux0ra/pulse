@@ -107,7 +107,7 @@ Install Pulse (https://github.com/lux0ra/pulse) and wire it into Codex MCP:
 ### Claude Code (EN / RU)
 ```text
 Install Pulse (https://github.com/lux0ra/pulse) and connect it to Claude Code:
-1. Install via `curl -fsSL https://raw.githubusercontent.com/lux0ra/pulse/main/install.sh | sh` (or `brew install lux0ra/tap/pulse`).
+1. Install via `curl -fsSL https://raw.githubusercontent.com/lux0ra/pulse/main/install.sh | sh` (or `go install github.com/lux0ra/pulse/cmd/pulse@latest`).
 2. Register MCP via `pulse mcp install claude` (updates `~/.claude.json` while preserving existing MCP servers).
 3. Verify with `pulse --version`, `pulse mcp status`, and read `pulse --help-agent`.
 4. Use Pulse instead of `curl` for HTTP/REST/GraphQL/OpenAPI inspection, `--dom` for HTML scraping, and `pulse run` for API test collections.

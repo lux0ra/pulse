@@ -11,4 +11,4 @@ Initial stable release of **Pulse** — a token-efficient API testing CLI, built
 - **Built-in MCP Server (`pulse mcp`):** zero-dependency stdio JSON-RPC 2.0 server exposing 8 tools + native installer for **Antigravity**, **Codex** (comment-preserving TOML), and **Claude Code**.
 - **Interactive TUI (`pulse`):** lazy-loaded Bubble Tea + Lip Gloss pink/purple studio with 4 views (`Send`, `Tests`, `History`, `MCP`), mouse support, timing waterfall, JSON syntax highlighting, OSC 52 clipboard copy, `Ctrl+K` command palette, `Ctrl+E` environments overlay, and cumulative token-savings stats (`pulse stats [reset]`, `pulse history clear`).
 - **Security:** streaming secret redaction across chunk boundaries, `0600` disk cache (no SQLite/CGO), ANSI stripping, and per-call random nonce untrusted-body delimiters.
-- **Cross-platform builds & CI:** macOS, Linux, and Windows (`amd64` & `arm64`), GoReleaser, Homebrew tap, `install.sh`, and automated size/startup/RSS/token benchmark gates.
+- **Cross-platform builds & CI:** macOS, Linux, and Windows (`amd64` & `arm64`), GoReleaser, `install.sh`, and automated size/startup/RSS/token benchmark gates.

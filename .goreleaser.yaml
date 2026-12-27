@@ -38,22 +38,6 @@ archives:
 checksum:
   name_template: checksums.txt
 
-# Uncomment once lux0ra/homebrew-tap and HOMEBREW_TAP_GITHUB_TOKEN secret are configured:
-# brews:
-#   - name: pulse
-#     repository:
-#       owner: lux0ra
-#       name: homebrew-tap
-#       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-#     directory: Formula
-#     homepage: https://github.com/lux0ra/pulse
-#     description: Token-efficient API testing CLI, MCP server & TUI for AI agents and humans
-#     license: MIT
-#     install: |
-#       bin.install "pulse"
-#     test: |
-#       system "#{bin}/pulse", "--version"
-
 changelog:
   sort: asc
   filters:
