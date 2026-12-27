@@ -145,23 +145,34 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 	switch name {
 	case "pulse_request":
 		var a struct {
-			Method    string            `json:"method"`
-			URL       string            `json:"url"`
-			Headers   map[string]string `json:"headers"`
-			Body      string            `json:"body"`
-			Pick      string            `json:"pick"`
-			Schema    bool              `json:"schema"`
-			DOM       bool              `json:"dom"`
-			MaxTokens int               `json:"max_tokens"`
-			DiffRef   string            `json:"diff_ref"`
-			Paginate  bool              `json:"paginate"`
-			MaxPages  int               `json:"max_pages"`
+			Method          string            `json:"method"`
+			URL             string            `json:"url"`
+			Headers         map[string]string `json:"headers"`
+			Body            string            `json:"body"`
+			Form            map[string]string `json:"form"`
+			Pick            string            `json:"pick"`
+			Schema          bool              `json:"schema"`
+			DOM             bool              `json:"dom"`
+			Trace           bool              `json:"trace"`
+			HeadersMode     string            `json:"headers_mode"`
+			OutputFile      string            `json:"output_file"`
+			FollowRedirects *bool             `json:"follow_redirects"`
+			Retries         int               `json:"retries"`
+			Insecure        bool              `json:"insecure"`
+			MaxTokens       int               `json:"max_tokens"`
+			DiffRef         string            `json:"diff_ref"`
+			Paginate        bool              `json:"paginate"`
+			MaxPages        int               `json:"max_pages"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
 		if a.MaxTokens <= 0 {
 			a.MaxTokens = 400
+		}
+		follow := true
+		if a.FollowRedirects != nil {
+			follow = *a.FollowRedirects
 		}
 		red := security.NewRedactor()
 		vars := security.LoadEnv(".", "", red)
@@ -173,11 +184,19 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 				red.Register(strings.ToUpper(k), exp)
 			}
 		}
+		var formFields []httpclient.FormField
+		for k, v := range a.Form {
+			formFields = append(formFields, httpclient.FormField{Key: k, Value: collection.Interpolate(v, vars)})
+		}
 		req := httpclient.Request{
 			Method:          a.Method,
 			URL:             collection.Interpolate(a.URL, vars),
 			Headers:         hdrs,
-			FollowRedirects: true,
+			FormFields:      formFields,
+			FollowRedirects: follow,
+			Retries:         a.Retries,
+			Insecure:        a.Insecure,
+			OutputFile:      a.OutputFile,
 		}
 		if a.Body != "" {
 			exp := collection.Interpolate(a.Body, vars)
@@ -206,6 +225,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		res, err := s.client.Do(ctx, req, s.store, red, func(meta store.EntryMeta, body io.Reader) error {
 			an, anErr := shrink.Analyze(meta, body, shrink.Options{
 				MaxTokens:  a.MaxTokens,
+				HeaderMode: shrink.HeaderMode(strings.ToLower(a.HeadersMode)),
 				SchemaOnly: a.Schema,
 				DOM:        a.DOM,
 				Pick:       a.Pick,
@@ -238,7 +258,14 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			}
 		}
 
-		out := red.RedactString(agent.FormatResponse(res.Meta, analysis, agent.FormatOptions{MaxTokens: a.MaxTokens}))
+		out := agent.FormatResponse(res.Meta, analysis, agent.FormatOptions{
+			MaxTokens: a.MaxTokens,
+			Trace:     a.Trace,
+		})
+		if a.OutputFile != "" {
+			out += fmt.Sprintf("\nsaved: %s (%d bytes)", a.OutputFile, res.Meta.BodySize)
+		}
+		out = red.RedactString(out)
 		if s.store != nil {
 			rawTok := (res.Meta.BodySize + 300) * 10 / 34
 			s.store.RecordSavings(rawTok, int64(shrink.EstimateTokens(out)))
@@ -252,6 +279,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Grep      string `json:"grep"`
 			Schema    bool   `json:"schema"`
 			DOM       bool   `json:"dom"`
+			Trace     bool   `json:"trace"`
 			Headers   string `json:"headers"`
 			Raw       bool   `json:"raw"`
 			MaxTokens int    `json:"max_tokens"`
@@ -293,7 +321,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		if err != nil {
 			return err.Error(), true
 		}
-		return agent.FormatResponse(meta, an, agent.FormatOptions{MaxTokens: a.MaxTokens}), false
+		return agent.FormatResponse(meta, an, agent.FormatOptions{
+			MaxTokens: a.MaxTokens,
+			Trace:     a.Trace,
+		}), false
 
 	case "pulse_diff":
 		var a struct {
@@ -481,17 +512,24 @@ func toolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"url"},
 				"properties": map[string]any{
-					"method":     map[string]any{"type": "string", "description": "HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD)"},
-					"url":        map[string]any{"type": "string", "description": "Target URL (supports {{ENV_VAR}} interpolation)"},
-					"headers":    map[string]any{"type": "object", "description": "Optional HTTP headers map"},
-					"body":       map[string]any{"type": "string", "description": "Optional request body"},
-					"pick":       map[string]any{"type": "string", "description": "Optional JSON path selector (e.g. .items[0:3].{id,name})"},
-					"schema":     map[string]any{"type": "boolean", "description": "Return JSON schema only"},
-					"dom":        map[string]any{"type": "boolean", "description": "For HTML: return compact parser-ready DOM skeleton (#id, .class, href, data-*, folded siblings)"},
-					"max_tokens": map[string]any{"type": "integer", "description": "Hard output token cap (default 400)"},
-					"diff_ref":   map[string]any{"type": "string", "description": "Compare response semantically against cached ref (e.g. @last)"},
-					"paginate":   map[string]any{"type": "boolean", "description": "Follow Link rel=next or next_cursor automatically"},
-					"max_pages":  map[string]any{"type": "integer", "description": "Max pages when paginate=true (default 5)"},
+					"method":           map[string]any{"type": "string", "description": "HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD)"},
+					"url":              map[string]any{"type": "string", "description": "Target URL (supports {{ENV_VAR}})"},
+					"headers":          map[string]any{"type": "object", "description": "Request headers map"},
+					"body":             map[string]any{"type": "string", "description": "Request body"},
+					"form":             map[string]any{"type": "object", "description": "Multipart form fields (prefix value with '@' to upload file)"},
+					"pick":             map[string]any{"type": "string", "description": "JSON path selector (e.g. .items[0:3].{id,name})"},
+					"schema":           map[string]any{"type": "boolean", "description": "Return JSON schema only"},
+					"dom":              map[string]any{"type": "boolean", "description": "HTML compact DOM skeleton (#id, .class, href, data-*, folded cards)"},
+					"trace":            map[string]any{"type": "boolean", "description": "Include proto, IP, TLS cert, redirect hops, and phase timings"},
+					"headers_mode":     map[string]any{"type": "string", "description": "Response headers: signal (default) | all | none"},
+					"output_file":      map[string]any{"type": "string", "description": "Stream raw response body directly to file path"},
+					"follow_redirects": map[string]any{"type": "boolean", "description": "Follow HTTP redirects (default true)"},
+					"retries":          map[string]any{"type": "integer", "description": "Retry count on 429/5xx/network errors"},
+					"insecure":         map[string]any{"type": "boolean", "description": "Skip TLS verification"},
+					"max_tokens":       map[string]any{"type": "integer", "description": "Hard output token cap (default 400)"},
+					"diff_ref":         map[string]any{"type": "string", "description": "Semantic diff against cached ref (e.g. @last)"},
+					"paginate":         map[string]any{"type": "boolean", "description": "Follow Link rel=next or next_cursor"},
+					"max_pages":        map[string]any{"type": "integer", "description": "Max pages when paginate=true (default 5)"},
 				},
 			},
 		},
@@ -505,7 +543,8 @@ func toolDefinitions() []map[string]any {
 					"pick":       map[string]any{"type": "string", "description": "JSON path projection (e.g. .users[0:3].{id,email})"},
 					"grep":       map[string]any{"type": "string", "description": "Case-insensitive streaming substring search"},
 					"schema":     map[string]any{"type": "boolean", "description": "Show inferred JSON schema only"},
-					"dom":        map[string]any{"type": "boolean", "description": "For HTML: show compact DOM skeleton (#id, .class, href, data-*, folded siblings)"},
+					"dom":        map[string]any{"type": "boolean", "description": "HTML compact DOM skeleton"},
+					"trace":      map[string]any{"type": "boolean", "description": "Show proto, IP, TLS cert, redirects, and phase timings"},
 					"headers":    map[string]any{"type": "string", "description": "signal | all | none"},
 					"raw":        map[string]any{"type": "boolean", "description": "Show raw body snippet (budget-capped)"},
 					"max_tokens": map[string]any{"type": "integer", "description": "Hard token budget (default 500)"},

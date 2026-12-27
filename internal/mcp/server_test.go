@@ -58,3 +58,54 @@ func TestMCPStdioInitializeListAndRequestTool(t *testing.T) {
 		t.Fatalf("pulse_inspect offline pick failed: %s", lines[3])
 	}
 }
+
+func TestMCPRequestTraceHeadersOutputAndMultipart(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Debug-Header", "visible-in-all")
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/upload" {
+			_ = r.ParseMultipartForm(1024 * 1024)
+			_, _ = w.Write([]byte(`{"note":"` + r.FormValue("note") + `"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer api.Close()
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("1.0.1-test", st)
+	outFile := filepath.Join(dir, "resp.json")
+
+	// Test trace + headers_mode=all + output_file
+	args1, _ := json.Marshal(map[string]any{
+		"method":       "GET",
+		"url":          api.URL + "/check",
+		"trace":        true,
+		"headers_mode": "all",
+		"output_file":  outFile,
+	})
+	txt1, isErr := srv.dispatchTool(context.Background(), "pulse_request", args1)
+	if isErr {
+		t.Fatalf("pulse_request failed: %s", txt1)
+	}
+	for _, want := range []string{"trace: HTTP/", "x-debug-header=visible-in-all", "saved: " + outFile} {
+		if !strings.Contains(txt1, want) {
+			t.Fatalf("expected %q in output:\n%s", want, txt1)
+		}
+	}
+
+	// Test multipart form field via MCP
+	args2, _ := json.Marshal(map[string]any{
+		"method": "POST",
+		"url":    api.URL + "/upload",
+		"form":   map[string]string{"note": "hello-mcp"},
+	})
+	txt2, isErr := srv.dispatchTool(context.Background(), "pulse_request", args2)
+	if isErr || !strings.Contains(txt2, "hello-mcp") {
+		t.Fatalf("multipart via MCP failed (isErr=%v):\n%s", isErr, txt2)
+	}
+}
