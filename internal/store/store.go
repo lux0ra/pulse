@@ -254,10 +254,10 @@ func (s *Store) ReRedactBody(ref string, redactor *security.Redactor) error {
 	if err != nil {
 		return err
 	}
-	defer src.Close()
 
 	tmpFile, err := os.CreateTemp(s.dir, ".reredact-*.tmp")
 	if err != nil {
+		_ = src.Close()
 		return err
 	}
 	tmpPath := tmpFile.Name()
@@ -271,6 +271,12 @@ func (s *Store) ReRedactBody(ref string, redactor *security.Redactor) error {
 
 	rw := redactor.NewRedactingWriter(tmpFile)
 	if _, err := io.Copy(rw, src); err != nil {
+		_ = src.Close()
+		_ = tmpFile.Close()
+		return err
+	}
+	// Close src BEFORE renaming over bodyPath (required on Windows, where open handles block os.Rename).
+	if err := src.Close(); err != nil {
 		_ = tmpFile.Close()
 		return err
 	}

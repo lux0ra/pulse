@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.1 — 2026-12-27
+
+- **Fix Windows cache re-redaction (`store.ReRedactBody`):** close the source `.body` handle before `os.Rename(tmpPath, bodyPath)` so Windows does not reject the atomic replacement with `Access is denied`; guard POSIX `0600` mode check in `store_test.go` on Windows.
+
 ## v1.2.0 — 2026-12-27
 
 Zero-dependency Postman migration, WebSocket client, and TUI authoring upgrades (+0.16 MB binary delta, 0 new external deps).

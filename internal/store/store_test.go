@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -62,13 +63,15 @@ func TestStoreStreamWriteResolveAndPermissions(t *testing.T) {
 		t.Fatalf("secret written to disk cache unredacted: %s", bodyBytes)
 	}
 
-	// Verify 0600 file permissions
-	info, err := os.Stat(filepath.Join(dir, meta1.ID+".body"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 perms, got %o", perm)
+	// Verify 0600 file permissions (POSIX only; Windows NTFS reports 0666).
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(dir, meta1.ID+".body"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 perms, got %o", perm)
+		}
 	}
 }
 
