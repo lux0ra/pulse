@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -167,5 +169,37 @@ func TestAuditTUISmallTerminalsFocusMouseAndHeaders(t *testing.T) {
 	if len(specs) != 2 || specs[0][0] != "Accept" || specs[0][1] != "text/html, application/xhtml+xml" ||
 		specs[1][0] != "Cache-Control" || specs[1][1] != "no-cache, no-store" {
 		t.Fatalf("splitHeaderSpecs broke comma values: %+v", specs)
+	}
+}
+
+func TestTUISaveRequestToCollectionMasksSecrets(t *testing.T) {
+	origDir, _ := os.Getwd()
+	dir := t.TempDir()
+	_ = os.Chdir(dir)
+	defer func() { _ = os.Chdir(origDir) }()
+
+	m := newModel("1.2.0-test")
+	m.methodIdx = 1 // POST
+	m.urlInput.SetValue("https://api.example.com/v1/orders")
+	m.hdrInput.SetValue("Authorization: Bearer raw_secret_token_999; Accept: application/json")
+	m.fullBody = "{\n  \"item\": \"coffee\"\n}"
+
+	name, file, err := m.saveCurrentRequestToCollection()
+	if err != nil {
+		t.Fatalf("saveCurrentRequestToCollection failed: %v", err)
+	}
+	if name != "post-orders" || file != "pulse.yaml" {
+		t.Fatalf("unexpected saved name/file: %q / %q", name, file)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "pulse.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	if strings.Contains(content, "raw_secret_token_999") {
+		t.Fatalf("raw secret leaked into saved pulse.yaml:\n%s", content)
+	}
+	if !strings.Contains(content, "Authorization: '{{AUTHORIZATION}}'") || !strings.Contains(content, "item: coffee") {
+		t.Fatalf("unexpected saved collection YAML:\n%s", content)
 	}
 }

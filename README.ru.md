@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.1.0-18181b?style=flat-square" alt="Release: v1.1.0" />
+  <img src="https://img.shields.io/badge/release-v1.2.0-18181b?style=flat-square" alt="Release: v1.2.0" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code-18181b?style=flat-square" alt="MCP ready" />
 </p>
@@ -122,13 +122,15 @@ id   | name            | status
 1002 | Project Alpha 2 | active
 ```
 
-### 6 команд, которых хватит почти всегда
+### Основные команды
 
 ```bash
-pulse                                       # Открыть красивый TUI (работает мышкой!)
+pulse                                       # Открыть красивый TUI (Ctrl+O $EDITOR, Ctrl+S сохранить!)
 pulse get https://api.example.com/users     # Сделать запрос (get/post/put/patch/delete)
 pulse get --dom https://example.com/shop    # Получить DOM-структуру HTML для парсера
 pulse get https://api.example.com --diff @last   # Показать только что изменилось
+pulse ws wss://echo.example.com -m '{"hi":1}' -n 1  # WebSocket запросы и фреймы (RFC 6455)
+pulse import-postman api.postman_collection.json -o pulse.yaml  # Переезд с Postman за 1 команду
 pulse run                                   # Прогнать API-тесты из pulse.yaml (1 строка при успехе)
 pulse stats                                 # Посмотреть, сколько токенов сэкономлено
 pulse update                                # Обновиться до последней версии

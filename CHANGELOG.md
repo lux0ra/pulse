@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.0 — 2026-12-27
+
+Zero-dependency Postman migration, WebSocket client, and TUI authoring upgrades (+0.16 MB binary delta, 0 new external deps).
+
+### New Features
+- **Postman Collection & Environment importer (`pulse import-postman`):** converts Postman v2.0/v2.1 `*.postman_collection.json` (plus optional `--env-file <env.json>`) into clean `.pulse.yaml` collections, flattening folders, extracting `pm.response.to.have.status(...)` assertions, and auto-replacing raw secrets/tokens/keys with `{{VAR}}` placeholders.
+- **RFC 6455 WebSocket client (`pulse ws <ws://|wss://url>`):** zero-dependency `ws://` / `wss://` client supporting custom headers, multiple `-m/--send` frames, `-n/--count` receive limit, `--wait` duration, automatic Ping→Pong handling, secret redaction, JSON frame collapsing, and `<untrusted-body:nonce>` isolation.
+- **TUI authoring upgrades (`internal/tui`):**
+  - `Ctrl+O` opens multiline JSON/text request bodies in `$VISUAL`/`$EDITOR` (`nano`/`vi`/`notepad`) via Bubble Tea `ExecProcess` and preserves the full multiline body when sending.
+  - `Ctrl+S` saves the current Send-view request directly into the active `.pulse.yaml` collection (or creates `pulse.yaml`), auto-masking sensitive headers and URL credentials.
+  - Press `e` on any step in the `Tests` view to load it directly into `Send` for interactive tweaking.
+
 ## v1.1.0 — 2026-12-27
 
 Full security, correctness, reliability, CLI, MCP, and TUI hardening release following a complete 14.1k-LOC codebase audit (all 8 Critical, 23 High, 19 Medium, and 11 Low findings resolved).

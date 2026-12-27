@@ -23,16 +23,18 @@ import (
 	httpclient "github.com/lux0ra/pulse/internal/http"
 	"github.com/lux0ra/pulse/internal/load"
 	"github.com/lux0ra/pulse/internal/mcp"
+	"github.com/lux0ra/pulse/internal/postman"
 	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/shrink"
 	"github.com/lux0ra/pulse/internal/snapshot"
 	"github.com/lux0ra/pulse/internal/spec"
 	"github.com/lux0ra/pulse/internal/store"
 	"github.com/lux0ra/pulse/internal/update"
+	"github.com/lux0ra/pulse/internal/ws"
 )
 
 var (
-	version = "1.1.0"
+	version = "1.2.0"
 	commit  = "local"
 )
 
@@ -92,6 +94,10 @@ func run(args []string) int {
 		return cmdLoad(args[1:])
 	case "from-curl":
 		return cmdFromCurl(args[1:])
+	case "import-postman", "from-postman":
+		return cmdImportPostman(args[1:])
+	case "ws", "websocket":
+		return cmdWS(args[1:])
 	case "batch":
 		return cmdBatch(args[1:])
 	case "stats":
@@ -105,6 +111,9 @@ func run(args []string) int {
 	default:
 		if strings.HasPrefix(args[0], "http://") || strings.HasPrefix(args[0], "https://") {
 			return cmdRequest(http.MethodGet, args)
+		}
+		if strings.HasPrefix(args[0], "ws://") || strings.HasPrefix(args[0], "wss://") {
+			return cmdWS(args)
 		}
 		fmt.Fprintf(os.Stderr, "unknown command %q (try: pulse --help-agent)\n", args[0])
 		return agent.ExitUsage
@@ -1997,6 +2006,212 @@ func cmdCache(args []string) int {
 	return agent.ExitOK
 }
 
+func cmdImportPostman(args []string) int {
+	args = expandEqFlags(args)
+	var (
+		colPath string
+		envPath string
+		outPath string
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		nextVal := func() (string, bool) {
+			if i+1 < len(args) {
+				i++
+				return args[i], true
+			}
+			return "", false
+		}
+		switch a {
+		case "-o", "--output":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			outPath = v
+		case "--env-file", "-e":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			envPath = v
+		default:
+			if strings.HasPrefix(a, "-") {
+				return usageErr("unknown flag: " + a)
+			}
+			if colPath != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
+			colPath = a
+		}
+	}
+	if colPath == "" {
+		return usageErr("usage: pulse import-postman <collection.postman_collection.json> [--env-file env.json] [-o out.pulse.yaml]")
+	}
+	col, err := postman.ImportFile(colPath, envPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return agent.ExitUsage
+	}
+	y, err := postman.ToYAML(col)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if outPath != "" {
+		if err := os.WriteFile(outPath, []byte(y), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("imported %d requests from Postman into %s\n", len(col.Requests), outPath)
+		return agent.ExitOK
+	}
+	fmt.Print(y)
+	return agent.ExitOK
+}
+
+func cmdWS(args []string) int {
+	args = expandEqFlags(args)
+	var (
+		rawURL     string
+		headers    = make(http.Header)
+		sendMsgs   []string
+		maxRecv    = 0
+		waitDur    = 3 * time.Second
+		timeout    = 10 * time.Second
+		maxTokens  = 400
+		insecure   = false
+		jsonOut    = false
+		envName    = ""
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		nextVal := func() (string, bool) {
+			if i+1 < len(args) {
+				i++
+				return args[i], true
+			}
+			return "", false
+		}
+		switch {
+		case a == "-H" || a == "--header":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			k, val, ok := strings.Cut(v, ":")
+			if !ok {
+				return usageErr("invalid header (want 'Key: Value'): " + v)
+			}
+			headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
+		case a == "-m" || a == "--send" || a == "-d":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			sendMsgs = append(sendMsgs, v)
+		case a == "-n" || a == "--count":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return usageErr("invalid --count: " + v)
+			}
+			maxRecv = n
+		case a == "--wait" || a == "-w":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return usageErr("invalid --wait: " + err.Error())
+			}
+			waitDur = d
+		case a == "--timeout":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --timeout")
+			}
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return usageErr("invalid --timeout: " + err.Error())
+			}
+			timeout = d
+		case a == "--max-tokens":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --max-tokens")
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return usageErr("invalid --max-tokens: " + v)
+			}
+			maxTokens = n
+		case a == "--env":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --env")
+			}
+			envName = v
+		case a == "-k" || a == "--insecure":
+			insecure = true
+		case a == "--json":
+			jsonOut = true
+		case strings.HasPrefix(a, "-"):
+			return usageErr("unknown flag: " + a)
+		default:
+			if rawURL != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
+			rawURL = a
+		}
+	}
+	if rawURL == "" {
+		return usageErr("usage: pulse ws <ws://|wss://url> [-m 'msg'] [-n 1] [--wait 3s] [-H 'Key: Val']")
+	}
+
+	redactor := security.NewRedactor()
+	vars := security.LoadEnv(".", envName, redactor)
+	rawURL = collection.Interpolate(rawURL, vars)
+	for k, vals := range headers {
+		for i, v := range vals {
+			vals[i] = collection.Interpolate(v, vars)
+		}
+		if security.IsSensitiveHeader(k) {
+			for _, v := range vals {
+				redactor.RegisterHeaderSecrets(k, v)
+			}
+		}
+	}
+	for i, m := range sendMsgs {
+		sendMsgs[i] = collection.Interpolate(m, vars)
+	}
+
+	res, err := ws.Run(context.Background(), ws.Options{
+		URL:        rawURL,
+		Headers:    headers,
+		Send:       sendMsgs,
+		MaxReceive: maxRecv,
+		Wait:       waitDur,
+		Timeout:    timeout,
+		Insecure:   insecure,
+	}, redactor)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(err.Error())))
+		return agent.ExitNetwork
+	}
+	if jsonOut {
+		b, _ := json.Marshal(res)
+		fmt.Println(redactor.RedactString(string(b)))
+		return agent.ExitOK
+	}
+	fmt.Println(redactor.RedactString(ws.FormatCompact(res, maxTokens)))
+	return agent.ExitOK
+}
+
 func cmdUpdate(args []string) int {
 	var (
 		checkOnly bool
@@ -2064,8 +2279,10 @@ USAGE:
   pulse run [file|dir] [flags]  Run YAML API test collection (1 line on pass)
   pulse spec <file|url> [flags] Compact OpenAPI/Swagger endpoint & schema map
   pulse gql <url> [query]       Send GraphQL query or compact --introspect
+  pulse ws <ws://url> [-m msg]  Send/receive WebSocket frames (RFC 6455)
   pulse load <url> [-n 50 -c 5] Fast concurrent latency & RPS check
   pulse from-curl "curl ..."    Convert/run curl command (--yaml, --run)
+  pulse import-postman <file>   Convert Postman v2.x JSON collection to YAML
   pulse mcp                     Start zero-dep stdio MCP server for AI agents
   pulse history [-n 15]         Show recent cached requests
   pulse cache [dir|clear]       Manage local response cache

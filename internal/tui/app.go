@@ -88,6 +88,7 @@ type model struct {
 	urlInput   textinput.Model
 	hdrInput   textinput.Model
 	bodyInput  textinput.Model
+	fullBody   string // multiline body from $EDITOR (when non-empty, used verbatim on send)
 	pickInput  textinput.Model
 	showExtras bool // Collapsible Headers/Body drawer (hidden by default for clean UI)
 	showFilter bool // Inline offline JSON --pick bar
@@ -367,6 +368,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.syncViewport()
+		return m, nil
+
+	case editorDoneMsg:
+		if msg.err != nil {
+			m.notice = "Editor failed: " + msg.err.Error()
+		} else {
+			m.fullBody = msg.content
+			m.bodyInput.SetValue(compactOneLineBody(msg.content))
+			m.showExtras = true
+			m.resizeLayout()
+			m.notice = fmt.Sprintf("Body updated (%dB)", len(msg.content))
+		}
 		return m, nil
 
 	case tea.MouseMsg:
@@ -657,6 +670,20 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.resizeLayout()
 			return m, nil
 		}
+	case "ctrl+o":
+		if m.view == viewSend {
+			return m, m.openBodyInEditorCmd()
+		}
+	case "ctrl+s":
+		if m.view == viewSend {
+			name, file, err := m.saveCurrentRequestToCollection()
+			if err != nil {
+				m.notice = "Save failed: " + err.Error()
+			} else {
+				m.notice = fmt.Sprintf("Saved %q -> %s", name, file)
+			}
+			return m, nil
+		}
 	}
 
 	// Handle active Command Palette overlay
@@ -796,7 +823,11 @@ func (m model) updateSend(msg tea.KeyMsg, isTyping bool) (tea.Model, tea.Cmd) {
 	case 1:
 		m.hdrInput, cmd = m.hdrInput.Update(msg)
 	case 2:
+		prev := m.bodyInput.Value()
 		m.bodyInput, cmd = m.bodyInput.Update(msg)
+		if m.bodyInput.Value() != prev {
+			m.fullBody = "" // inline edit overrides prior $EDITOR buffer
+		}
 	case 4:
 		m.pickInput, cmd = m.pickInput.Update(msg)
 	}
@@ -839,6 +870,44 @@ func (m model) updateTests(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.loading = true
 		m.notice = "Running " + col.Name
 		return m, m.runSuiteCmd(col, "")
+	case "e":
+		if m.stepIdx < len(col.Requests) {
+			step := col.Requests[m.stepIdx]
+			u := step.URL
+			if !strings.Contains(u, "://") && col.BaseURL != "" {
+				u = strings.TrimRight(col.BaseURL, "/") + "/" + strings.TrimLeft(u, "/")
+			}
+			m.urlInput.SetValue(u)
+			for i, meth := range httpMethods {
+				if strings.EqualFold(meth, step.Method) {
+					m.methodIdx = i
+					break
+				}
+			}
+			var hdrs []string
+			for k, v := range step.Headers {
+				hdrs = append(hdrs, k+": "+v)
+			}
+			sort.Strings(hdrs)
+			m.hdrInput.SetValue(strings.Join(hdrs, "; "))
+			m.fullBody = ""
+			if step.Body != nil {
+				if s, ok := step.Body.(string); ok {
+					m.fullBody = s
+					m.bodyInput.SetValue(compactOneLineBody(s))
+				} else if jb, err := json.MarshalIndent(step.Body, "", "  "); err == nil {
+					m.fullBody = string(jb)
+					m.bodyInput.SetValue(compactOneLineBody(string(jb)))
+				}
+				m.showExtras = true
+			} else {
+				m.bodyInput.SetValue("")
+			}
+			m.view = viewSend
+			m.setFocus(0)
+			m.resizeLayout()
+			m.notice = "Loaded step " + step.Name + " into Send"
+		}
 	case "[":
 		if m.colIdx > 0 {
 			m.colIdx--
@@ -1053,6 +1122,13 @@ func looksLikeHeaderEntry(s string) bool {
 	return true
 }
 
+func (m model) effectiveBody() string {
+	if m.fullBody != "" {
+		return m.fullBody
+	}
+	return m.bodyInput.Value()
+}
+
 func (m *model) sendRequestCmd() tea.Cmd {
 	rawURL := strings.TrimSpace(m.urlInput.Value())
 	if rawURL == "" {
@@ -1061,7 +1137,7 @@ func (m *model) sendRequestCmd() tea.Cmd {
 	}
 	method := httpMethods[m.methodIdx]
 	hdrRaw := m.hdrInput.Value()
-	bodyRaw := m.bodyInput.Value()
+	bodyRaw := m.effectiveBody()
 	envName := m.activeEnv
 	if envName == "default" {
 		envName = ""
@@ -1676,8 +1752,9 @@ func (m model) viewFooter(w int) string {
 		hints = []string{
 			m.theme.hint("Enter", "Send"),
 			m.theme.hint("Ctrl+K", "Commands"),
-			m.theme.hint("Ctrl+M", "Method"),
 			m.theme.hint("Ctrl+B", "Body"),
+			m.theme.hint("Ctrl+O", "Editor"),
+			m.theme.hint("Ctrl+S", "Save"),
 			m.theme.hint("Ctrl+E", "Env"),
 			m.theme.hint("y", "Copy"),
 			m.theme.hint("Ctrl+C", "Quit"),
@@ -1687,6 +1764,7 @@ func (m model) viewFooter(w int) string {
 			m.theme.hint("↑/↓", "Select"),
 			m.theme.hint("Enter", "Run step"),
 			m.theme.hint("r", "Run all"),
+			m.theme.hint("e", "Edit"),
 			m.theme.hint("1-4", "Views"),
 			m.theme.hint("q", "Quit"),
 		}

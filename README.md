@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.1.0-18181b?style=flat-square" alt="Release: v1.1.0" />
+  <img src="https://img.shields.io/badge/release-v1.2.0-18181b?style=flat-square" alt="Release: v1.2.0" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code-18181b?style=flat-square" alt="MCP ready" />
 </p>
@@ -122,13 +122,15 @@ id   | name            | status
 1002 | Project Alpha 2 | active
 ```
 
-### 6 Commands You Actually Need
+### Commands You Actually Need
 
 ```bash
-pulse                                       # Open the interactive TUI (mouse works!)
+pulse                                       # Open the interactive TUI (Ctrl+O $EDITOR, Ctrl+S save!)
 pulse get https://api.example.com/users     # Send a request (get/post/put/patch/delete)
 pulse get --dom https://example.com/shop    # Get clean HTML structure for scraping
 pulse get https://api.example.com --diff @last   # See only what changed since last call
+pulse ws wss://echo.example.com -m '{"hi":1}' -n 1  # WebSocket send/receive (RFC 6455)
+pulse import-postman api.postman_collection.json -o pulse.yaml  # Migrate from Postman in 1 command
 pulse run                                   # Run your project's pulse.yaml API tests (1 line on pass!)
 pulse stats                                 # See total tokens saved
 pulse update                                # Self-update to the latest release

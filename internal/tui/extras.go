@@ -193,6 +193,8 @@ var defaultPaletteItems = []paletteItem{
 	{id: "send", title: "Send Request", shortcut: "Enter", desc: "Execute the current HTTP request"},
 	{id: "method", title: "Cycle HTTP Method", shortcut: "Ctrl+M", desc: "Switch GET / POST / PUT / PATCH / DELETE"},
 	{id: "extras", title: "Toggle Headers & Body", shortcut: "Ctrl+B", desc: "Show or hide request headers and body inputs"},
+	{id: "edit_body", title: "Edit Body in $EDITOR", shortcut: "Ctrl+O", desc: "Open multiline JSON/text request body in external editor"},
+	{id: "save_req", title: "Save Request to Collection", shortcut: "Ctrl+S", desc: "Append current request to active .pulse.yaml (secrets masked)"},
 	{id: "filter", title: "Filter JSON (--pick)", shortcut: "Ctrl+F", desc: "Extract fields offline from cached response"},
 	{id: "copy_resp", title: "Copy Response", shortcut: "y", desc: "Copy current response view to clipboard"},
 	{id: "copy_curl", title: "Copy as curl", shortcut: "C", desc: "Copy reproducible redacted curl command"},
@@ -310,6 +312,17 @@ func (m model) execPaletteAction(id string) (tea.Model, tea.Cmd) {
 		m.view = viewSend
 		m.showExtras = !m.showExtras
 		m.resizeLayout()
+		m.restoreFocus()
+	case "edit_body":
+		m.view = viewSend
+		return m, m.openBodyInEditorCmd()
+	case "save_req":
+		name, file, err := m.saveCurrentRequestToCollection()
+		if err != nil {
+			m.notice = "Save failed: " + err.Error()
+		} else {
+			m.notice = fmt.Sprintf("Saved %q -> %s", name, file)
+		}
 		m.restoreFocus()
 	case "filter":
 		if m.hasResp {
