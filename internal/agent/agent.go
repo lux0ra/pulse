@@ -27,27 +27,80 @@ type FormatOptions struct {
 	Trace     bool
 }
 
+// OmitRedundantSchema reports whether a small complete JSON response omits the schema line
+// because sample already shows 100% of fields and values.
+func OmitRedundantSchema(meta store.EntryMeta, a *shrink.Analysis) bool {
+	if a == nil {
+		return false
+	}
+	return a.Schema != "" && a.Sample != "" && meta.BodySize > 0 && meta.BodySize <= 700 &&
+		!strings.Contains(a.Sample, "...+") && !strings.Contains(a.Sample, "_keys}")
+}
+
+func cleanHeaders(in []shrink.HeaderKV) []shrink.HeaderKV {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]shrink.HeaderKV, len(in))
+	for i, kv := range in {
+		out[i] = shrink.HeaderKV{
+			Key:   security.StripANSI(kv.Key),
+			Value: security.StripANSI(kv.Value),
+		}
+	}
+	return out
+}
+
+func cleanTrace(tr *store.TraceInfo) *store.TraceInfo {
+	if tr == nil {
+		return nil
+	}
+	cp := &store.TraceInfo{
+		Proto:      security.StripANSI(tr.Proto),
+		RemoteAddr: security.StripANSI(tr.RemoteAddr),
+		TLSVersion: security.StripANSI(tr.TLSVersion),
+		TLSSubject: security.StripANSI(tr.TLSSubject),
+		TLSIssuer:  security.StripANSI(tr.TLSIssuer),
+		TLSExpires: security.StripANSI(tr.TLSExpires),
+	}
+	if len(tr.Redirects) > 0 {
+		cp.Redirects = make([]string, len(tr.Redirects))
+		for i, r := range tr.Redirects {
+			cp.Redirects[i] = security.StripANSI(r)
+		}
+	}
+	return cp
+}
+
 // FormatResponse renders an HTTP response in Pulse's ultra-compact, prompt-injection-safe agent format.
 func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions) string {
 	if opts.MaxTokens <= 0 {
 		opts.MaxTokens = 400
 	}
 	nonce := security.NewNonce()
+	cleanStatus := security.StripANSI(meta.Status)
+	cleanCT := security.StripANSI(shortCT(meta.ContentType))
+	sanHeaders := cleanHeaders(a.Headers)
+
+	errHint := ""
+	if a.ErrorHint != "" && (meta.StatusCode >= 400 || meta.StatusCode == 0 || !isInformationalHint(a.ErrorHint)) {
+		errHint = security.StripANSI(a.ErrorHint)
+	}
 
 	if opts.JSONOut {
 		payload := map[string]any{
 			"status":       meta.StatusCode,
 			"duration_ms":  meta.Timings.TotalMs,
 			"size_bytes":   meta.BodySize,
-			"content_type": shortCT(meta.ContentType),
+			"content_type": cleanCT,
 			"ref":          meta.ID,
 			"nonce":        nonce,
-			"headers":      a.Headers,
+			"headers":      sanHeaders,
 			"omitted_hdrs": a.OmittedHdr,
 			"kind":         a.Kind,
 		}
-		if a.ErrorHint != "" {
-			payload["error_hint"] = security.StripANSI(a.ErrorHint)
+		if errHint != "" {
+			payload["error_hint"] = errHint
 		}
 		if a.Schema != "" {
 			payload["schema"] = security.StripANSI(a.Schema)
@@ -62,20 +115,18 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 			payload["text"] = security.StripANSI(a.Text)
 		}
 		if opts.Trace && meta.Trace != nil {
-			payload["trace"] = meta.Trace
+			payload["trace"] = cleanTrace(meta.Trace)
 			payload["timings"] = meta.Timings
 		}
-		b, _ := json.Marshal(payload)
-		out, _ := shrink.TruncateToTokens(string(b), opts.MaxTokens, "...}")
-		return out
+		return marshalBudgetedJSON(payload, opts.MaxTokens, []string{"text", "sample", "picked", "schema", "error_hint"})
 	}
 
 	// Line 1: compact status summary (always kept).
 	statusLine := fmt.Sprintf("%s · %dms · %s · %s",
-		meta.Status,
+		cleanStatus,
 		meta.Timings.TotalMs,
 		formatBytes(meta.BodySize),
-		shortCT(meta.ContentType),
+		cleanCT,
 	)
 	if meta.ID != "" {
 		statusLine += " · ref:" + meta.ID
@@ -86,10 +137,10 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 
 	// Optional headers line (only emit when signal headers are present — saves tokens on noise-only responses).
 	var hdrLine string
-	if len(a.Headers) > 0 {
-		parts := make([]string, 0, len(a.Headers))
-		for _, kv := range a.Headers {
-			parts = append(parts, kv.Key+"="+security.StripANSI(kv.Value))
+	if len(sanHeaders) > 0 {
+		parts := make([]string, 0, len(sanHeaders))
+		for _, kv := range sanHeaders {
+			parts = append(parts, kv.Key+"="+kv.Value)
 		}
 		hdrLine = "headers: " + strings.Join(parts, " ")
 		if a.OmittedHdr > 0 {
@@ -99,9 +150,9 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 
 	// Build untrusted body sections in priority order.
 	var bodySections []shrink.BudgetSection
-	if a.ErrorHint != "" {
+	if errHint != "" {
 		bodySections = append(bodySections, shrink.BudgetSection{
-			Text: "error: " + security.StripANSI(a.ErrorHint),
+			Text: "error: " + errHint,
 		})
 	}
 	if a.Picked != "" {
@@ -110,9 +161,8 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 		})
 	}
 	// For small complete JSON responses (no folded arrays or omitted keys), sample already
-	// contains 100% of keys and values — omit redundant schema line to avoid duplicating small payloads!
-	omitRedundantSchema := a.Schema != "" && a.Sample != "" && meta.BodySize > 0 && meta.BodySize <= 700 &&
-		!strings.Contains(a.Sample, "...+") && !strings.Contains(a.Sample, "_keys}")
+	// contains 100% of keys and values — omit redundant schema line to avoid duplicating small payloads.
+	omitRedundantSchema := OmitRedundantSchema(meta, a)
 	if a.Schema != "" && !omitRedundantSchema {
 		bodySections = append(bodySections, shrink.BudgetSection{
 			Text: "schema: " + security.StripANSI(a.Schema),
@@ -139,34 +189,40 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 	var headerParts []string
 	headerParts = append(headerParts, statusLine)
 	if opts.Trace && meta.Trace != nil {
-		trLine := fmt.Sprintf("trace: %s", meta.Trace.Proto)
-		if meta.Trace.RemoteAddr != "" {
-			trLine += " · " + meta.Trace.RemoteAddr
+		tr := cleanTrace(meta.Trace)
+		trLine := fmt.Sprintf("trace: %s", tr.Proto)
+		if tr.RemoteAddr != "" {
+			trLine += " · " + tr.RemoteAddr
 		}
 		trLine += fmt.Sprintf(" · dns=%dms conn=%dms tls=%dms ttfb=%dms total=%dms",
 			meta.Timings.DNSMs, meta.Timings.ConnectMs, meta.Timings.TLSMs, meta.Timings.TTFBMs, meta.Timings.TotalMs)
 		headerParts = append(headerParts, trLine)
-		if meta.Trace.TLSVersion != "" {
-			tlsLine := "tls: " + meta.Trace.TLSVersion
-			if meta.Trace.TLSSubject != "" {
-				tlsLine += " · cn=" + meta.Trace.TLSSubject
+		if tr.TLSVersion != "" {
+			tlsLine := "tls: " + tr.TLSVersion
+			if tr.TLSSubject != "" {
+				tlsLine += " · cn=" + tr.TLSSubject
 			}
-			if meta.Trace.TLSIssuer != "" {
-				tlsLine += " · issuer=" + meta.Trace.TLSIssuer
+			if tr.TLSIssuer != "" {
+				tlsLine += " · issuer=" + tr.TLSIssuer
 			}
-			if meta.Trace.TLSExpires != "" {
-				tlsLine += " · exp=" + meta.Trace.TLSExpires
+			if tr.TLSExpires != "" {
+				tlsLine += " · exp=" + tr.TLSExpires
 			}
 			headerParts = append(headerParts, tlsLine)
 		}
-		if len(meta.Trace.Redirects) > 0 {
-			headerParts = append(headerParts, "redirects: "+strings.Join(meta.Trace.Redirects, " | "))
+		if len(tr.Redirects) > 0 {
+			headerParts = append(headerParts, "redirects: "+strings.Join(tr.Redirects, " | "))
 		}
 	}
 	if hdrLine != "" {
 		headerParts = append(headerParts, hdrLine)
 	}
 	headerBlock := strings.Join(headerParts, "\n")
+
+	// Cap headerBlock when --headers=all or huge redirect chains would blow past MaxTokens.
+	if maxHdr := opts.MaxTokens / 2; maxHdr >= 40 && shrink.EstimateTokens(headerBlock) > maxHdr {
+		headerBlock, _ = shrink.TruncateToTokens(headerBlock, maxHdr, " ...[headers truncated]")
+	}
 
 	if len(bodySections) == 0 {
 		return headerBlock + "\nbody: <empty>"
@@ -182,8 +238,45 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 
 	truncSuffix := fmt.Sprintf(" ...[truncated, inspect %s]", refOrLast(meta.ID))
 	bodyText, _ := shrink.FitBudget(bodySections, bodyBudget, truncSuffix)
+	bodyText = security.NeutralizeUntrustedTag(bodyText)
 
 	return headerBlock + "\n" + openTag + "\n" + bodyText + "\n" + closeTag
+}
+
+func isInformationalHint(hint string) bool {
+	lh := strings.ToLower(strings.TrimSpace(hint))
+	return strings.HasPrefix(lh, "message=") || strings.HasPrefix(lh, "detail=") || strings.HasPrefix(lh, "details=")
+}
+
+// marshalBudgetedJSON always emits valid JSON fitting within maxTokens by trimming large string fields
+// before marshaling (never slicing raw JSON mid-object).
+func marshalBudgetedJSON(payload map[string]any, maxTokens int, trimOrder []string) string {
+	b, _ := json.Marshal(payload)
+	if maxTokens <= 0 || shrink.EstimateTokens(string(b)) <= maxTokens {
+		return string(b)
+	}
+	payload["truncated"] = true
+	for _, field := range trimOrder {
+		s, ok := payload[field].(string)
+		if !ok || s == "" {
+			continue
+		}
+		b, _ = json.Marshal(payload)
+		over := shrink.EstimateTokens(string(b)) - maxTokens
+		if over <= 0 {
+			return string(b)
+		}
+		curToks := shrink.EstimateTokens(s)
+		target := curToks - over - 8
+		if target < 16 {
+			payload[field] = "...[truncated]"
+		} else {
+			trimmed, _ := shrink.TruncateToTokens(s, target, "...[truncated]")
+			payload[field] = trimmed
+		}
+	}
+	b, _ = json.Marshal(payload)
+	return string(b)
 }
 
 // FormatRunReport renders collection test results:
@@ -192,40 +285,60 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 func FormatRunReport(r *collection.RunReport, verbose bool, opts FormatOptions) string {
 	if opts.JSONOut {
 		b, _ := json.Marshal(r)
-		if opts.MaxTokens > 0 {
-			s, _ := shrink.TruncateToTokens(string(b), opts.MaxTokens, "...}")
-			return s
+		if opts.MaxTokens <= 0 || shrink.EstimateTokens(string(b)) <= opts.MaxTokens {
+			return string(b)
 		}
-		return string(b)
+		// Return a valid compact JSON summary if full step details exceed MaxTokens.
+		compact := map[string]any{
+			"collection":  r.Collection,
+			"file":        r.File,
+			"env":         r.Env,
+			"total":       r.Total,
+			"passed":      r.Passed,
+			"failed":      r.Failed,
+			"duration_ms": r.DurationMs,
+			"truncated":   true,
+		}
+		var failedSteps []collection.StepResult
+		for _, st := range r.Steps {
+			if !st.Passed {
+				failedSteps = append(failedSteps, st)
+			}
+		}
+		if len(failedSteps) > 0 {
+			compact["failed_steps"] = failedSteps
+		}
+		cb, _ := json.Marshal(compact)
+		return string(cb)
 	}
 
 	var b strings.Builder
 	if r.Failed == 0 {
-		fmt.Fprintf(&b, "PASS %d/%d (%dms) %s", r.Passed, r.Total, r.DurationMs, r.Collection)
+		fmt.Fprintf(&b, "PASS %d/%d (%dms) %s", r.Passed, r.Total, r.DurationMs, security.StripANSI(r.Collection))
 		if r.Env != "" {
-			fmt.Fprintf(&b, " [env:%s]", r.Env)
+			fmt.Fprintf(&b, " [env:%s]", security.StripANSI(r.Env))
 		}
 		if verbose {
 			for _, st := range r.Steps {
-				fmt.Fprintf(&b, "\n  ok   %-20s %d (%dms) ref:%s", st.Name, st.StatusCode, st.DurationMs, st.Ref)
+				fmt.Fprintf(&b, "\n  ok   %-20s %d (%dms) ref:%s", security.StripANSI(st.Name), st.StatusCode, st.DurationMs, st.Ref)
 			}
 		}
 		return b.String()
 	}
 
-	fmt.Fprintf(&b, "FAIL %d/%d passed (%dms) %s", r.Passed, r.Total, r.DurationMs, r.Collection)
+	fmt.Fprintf(&b, "FAIL %d/%d passed (%dms) %s", r.Passed, r.Total, r.DurationMs, security.StripANSI(r.Collection))
 	if r.Env != "" {
-		fmt.Fprintf(&b, " [env:%s]", r.Env)
+		fmt.Fprintf(&b, " [env:%s]", security.StripANSI(r.Env))
 	}
 	for _, st := range r.Steps {
 		if st.Passed && !verbose {
 			continue
 		}
 		if st.Passed {
-			fmt.Fprintf(&b, "\n  ok   %-20s %d (%dms) ref:%s", st.Name, st.StatusCode, st.DurationMs, st.Ref)
+			fmt.Fprintf(&b, "\n  ok   %-20s %d (%dms) ref:%s", security.StripANSI(st.Name), st.StatusCode, st.DurationMs, st.Ref)
 			continue
 		}
-		fmt.Fprintf(&b, "\n  FAIL %s (%s %s)", st.Name, st.Method, st.URL)
+		fmt.Fprintf(&b, "\n  FAIL %s (%s %s)", security.StripANSI(st.Name), security.StripANSI(st.Method), security.StripANSI(st.URL))
 		if st.StatusCode > 0 {
 			fmt.Fprintf(&b, " -> %d (%dms) ref:%s", st.StatusCode, st.DurationMs, st.Ref)
 		}
@@ -258,7 +371,8 @@ func FormatHistory(entries []store.EntryMeta, jsonOut bool) string {
 			b.WriteByte('\n')
 		}
 		fmt.Fprintf(&b, "%s  %d  %-6s  %4dms  %7s  %s",
-			e.ID, e.StatusCode, e.Method, e.Timings.TotalMs, formatBytes(e.BodySize), e.URL)
+			security.StripANSI(e.ID), e.StatusCode, security.StripANSI(e.Method),
+			e.Timings.TotalMs, formatBytes(e.BodySize), security.StripANSI(e.URL))
 	}
 	return b.String()
 }

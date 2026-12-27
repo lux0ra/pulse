@@ -2,13 +2,16 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lux0ra/pulse/internal/agent"
 	"github.com/lux0ra/pulse/internal/collection"
@@ -20,6 +23,8 @@ import (
 	"github.com/lux0ra/pulse/internal/spec"
 	"github.com/lux0ra/pulse/internal/store"
 )
+
+const maxMCPMessageBytes = 32 * 1024 * 1024 // 32 MiB soft cap per JSON-RPC message
 
 // Server is a lightweight, zero-dependency MCP stdio server exposing Pulse directly to AI agents.
 // It reuses one pooled HTTP client and cache across the entire session for sub-millisecond dispatch.
@@ -38,16 +43,34 @@ func NewServer(version string, st *store.Store) *Server {
 	}
 }
 
+type rpcID struct {
+	present bool
+	raw     json.RawMessage
+}
+
+func (id *rpcID) UnmarshalJSON(b []byte) error {
+	id.present = true
+	id.raw = append(json.RawMessage(nil), b...)
+	return nil
+}
+
+func (id rpcID) MarshalJSON() ([]byte, error) {
+	if !id.present || len(id.raw) == 0 {
+		return []byte("null"), nil
+	}
+	return id.raw, nil
+}
+
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      any             `json:"id,omitempty"`
+	ID      rpcID           `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 type rpcResponse struct {
 	JSONRPC string    `json:"jsonrpc"`
-	ID      any       `json:"id"`
+	ID      rpcID     `json:"id"`
 	Result  any       `json:"result,omitempty"`
 	Error   *rpcError `json:"error,omitempty"`
 }
@@ -57,37 +80,90 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+var nullRPCID = rpcID{present: true, raw: json.RawMessage("null")}
+
 // ServeStdio reads newline-delimited JSON-RPC 2.0 messages from r and writes responses to w.
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	br := bufio.NewReaderSize(r, 64*1024)
 	enc := json.NewEncoder(w)
 
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		var req rpcRequest
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
+		rawLine, tooLong, err := readLineSoftCap(br, maxMCPMessageBytes)
+		if err != nil && errors.Is(err, io.EOF) && len(rawLine) == 0 {
+			return nil
+		}
+		if tooLong {
 			_ = enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
-				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+				ID:      nullRPCID,
+				Error:   &rpcError{Code: -32700, Message: "message exceeds 32 MiB limit"},
 			})
-			continue
-		}
-		// Notifications have no ID and expect no response.
-		if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
-			continue
-		}
-		resp := s.handle(ctx, req)
-		if req.ID != nil {
-			if err := enc.Encode(resp); err != nil {
+			if err != nil && !errors.Is(err, io.EOF) {
 				return err
 			}
+			continue
+		}
+		line := bytes.TrimSpace(rawLine)
+		if len(line) > 0 {
+			var req rpcRequest
+			if uErr := json.Unmarshal(line, &req); uErr != nil {
+				_ = enc.Encode(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      nullRPCID,
+					Error:   &rpcError{Code: -32700, Message: "parse error: " + uErr.Error()},
+				})
+			} else if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+				respID := req.ID
+				if !respID.present {
+					respID = nullRPCID
+				}
+				_ = enc.Encode(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      respID,
+					Error:   &rpcError{Code: -32600, Message: "invalid request: jsonrpc \"2.0\" and non-empty method required"},
+				})
+			} else if !req.ID.present {
+				// JSON-RPC 2.0 notification (no "id" field): never send a response and don't trigger side-effecting tool calls.
+			} else {
+				resp := s.handle(ctx, req)
+				if eErr := enc.Encode(resp); eErr != nil {
+					return eErr
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
 		}
 	}
-	return sc.Err()
+}
+
+func readLineSoftCap(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var line []byte
+	tooLong := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 && !tooLong {
+			if len(line)+len(frag) > maxBytes {
+				tooLong = true
+				line = nil
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		if err == nil {
+			return line, tooLong, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return line, tooLong, err
+	}
 }
 
 func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
@@ -129,8 +205,13 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 			Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
 		}
 	}
+	// Per MCP spec, "arguments" is optional when a tool has no required params.
+	args := bytes.TrimSpace(params.Arguments)
+	if len(args) == 0 || bytes.Equal(args, []byte("null")) {
+		args = json.RawMessage("{}")
+	}
 
-	text, isErr := s.dispatchTool(ctx, params.Name, params.Arguments)
+	text, isErr := s.dispatchTool(ctx, params.Name, args)
 	return rpcResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
@@ -167,6 +248,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
+		if strings.TrimSpace(a.URL) == "" {
+			return "invalid arguments: url is required", true
+		}
 		if a.MaxTokens <= 0 {
 			a.MaxTokens = 400
 		}
@@ -181,7 +265,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			exp := collection.Interpolate(v, vars)
 			hdrs.Set(k, exp)
 			if security.IsSensitiveHeader(k) {
-				red.Register(strings.ToUpper(k), exp)
+				red.RegisterHeaderSecrets(k, exp)
 			}
 		}
 		var formFields []httpclient.FormField
@@ -209,7 +293,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		if a.Paginate {
 			pr, err := s.client.DoPaginated(ctx, req, a.MaxPages, s.store, red)
 			if err != nil {
-				return red.RedactString(err.Error()), true
+				return security.StripANSI(red.RedactString(err.Error())), true
 			}
 			return red.RedactString(httpclient.FormatPaginated(pr, a.Pick, a.MaxTokens)), false
 		}
@@ -234,25 +318,29 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			return anErr
 		})
 		if err != nil {
-			return red.RedactString(err.Error()), true
+			return security.StripANSI(red.RedactString(err.Error())), true
 		}
 
 		if prevID != "" && s.store != nil && res.Cached {
 			fA, mA, eA := s.store.OpenBody(prevID)
-			fB, mB, eB := s.store.OpenBody(res.Meta.ID)
-			if eA == nil && eB == nil {
+			if eA == nil {
 				defer fA.Close()
+			}
+			fB, mB, eB := s.store.OpenBody(res.Meta.ID)
+			if eB == nil {
 				defer fB.Close()
+			}
+			if eA == nil && eB == nil {
 				if d, err := shrink.Diff(mA, fA, mB, fB); err == nil {
 					out := shrink.FormatDiff(d)
 					out, _ = shrink.TruncateToTokens(out, a.MaxTokens, "\n...[truncated]")
-					return red.RedactString(out), false
+					return security.WrapUntrusted(red.RedactString(out), security.NewNonce()), false
 				}
 			}
 		}
 
-		if !a.Schema && a.Pick == "" && analysis != nil && analysis.Schema != "" && s.store != nil {
-			epKey := snapshot.KeyFromRequest(req.Method, res.Meta.URL)
+		if !a.Schema && a.Pick == "" && analysis != nil && analysis.Schema != "" && !agent.OmitRedundantSchema(res.Meta, analysis) && s.store != nil {
+			epKey := snapshot.KeyFromRequest(res.Meta.Method, res.Meta.URL)
 			if same, hashID := s.store.CheckSchemaSeen(epKey, analysis.Schema); same {
 				analysis.Schema = "unchanged (" + hashID + ", schema=true to expand)"
 			}
@@ -332,7 +420,12 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			RefB      string `json:"ref_b"`
 			MaxTokens int    `json:"max_tokens"`
 		}
-		_ = json.Unmarshal(rawArgs, &a)
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if s.store == nil {
+			return "cache unavailable", true
+		}
 		if a.RefA == "" {
 			a.RefA = "@prev"
 		}
@@ -358,7 +451,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		out := shrink.FormatDiff(d)
 		out, _ = shrink.TruncateToTokens(out, a.MaxTokens, "\n...[truncated]")
-		return out, false
+		return security.WrapUntrusted(out, security.NewNonce()), false
 
 	case "pulse_run":
 		var a struct {
@@ -368,7 +461,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			FailFast bool   `json:"fail_fast"`
 			Verbose  bool   `json:"verbose"`
 		}
-		_ = json.Unmarshal(rawArgs, &a)
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
 		if a.File == "" {
 			files := collection.Discover(".")
 			if len(files) == 0 {
@@ -395,7 +490,12 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		var a struct {
 			Limit int `json:"limit"`
 		}
-		_ = json.Unmarshal(rawArgs, &a)
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid arguments: " + err.Error(), true
+		}
+		if s.store == nil {
+			return "cache unavailable", true
+		}
 		if a.Limit <= 0 {
 			a.Limit = 10
 		}
@@ -413,19 +513,22 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			MaxTokens int    `json:"max_tokens"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
-			return err.Error(), true
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(a.Source) == "" {
+			return "invalid arguments: source is required", true
 		}
 		if a.MaxTokens <= 0 {
 			a.MaxTokens = 600
 		}
 		doc, err := spec.Load(ctx, a.Source)
 		if err != nil {
-			return err.Error(), true
+			return security.StripANSI(err.Error()), true
 		}
 		eps := doc.Filter(a.Grep, a.Endpoint)
 		out := doc.FormatCompact(eps, a.Endpoint != "" || a.Grep != "")
 		out, _ = shrink.TruncateToTokens(out, a.MaxTokens, "\n...[truncated, narrow with grep/endpoint]")
-		return out, false
+		return security.WrapUntrusted(out, security.NewNonce()), false
 
 	case "pulse_load":
 		var a struct {
@@ -435,7 +538,16 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Concurrency int    `json:"concurrency"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
-			return err.Error(), true
+			return "invalid arguments: " + err.Error(), true
+		}
+		if strings.TrimSpace(a.URL) == "" {
+			return "invalid arguments: url is required", true
+		}
+		if a.Requests > 10000 {
+			a.Requests = 10000
+		}
+		if a.Concurrency > 100 {
+			a.Concurrency = 100
 		}
 		rep, err := load.Run(ctx, load.Options{
 			Method:      a.Method,
@@ -444,7 +556,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Concurrency: a.Concurrency,
 		})
 		if err != nil {
-			return err.Error(), true
+			return security.StripANSI(err.Error()), true
 		}
 		return rep.FormatOneLine(), rep.Errors > 0
 
@@ -456,21 +568,27 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			} `json:"requests"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
-			return err.Error(), true
+			return "invalid arguments: " + err.Error(), true
 		}
 		if len(a.Requests) == 0 {
 			return "requests array is empty", true
 		}
 		red := security.NewRedactor()
+		vars := security.LoadEnv(".", "", red)
 		lines := make([]string, len(a.Requests))
+		var failCnt atomic.Int64
+		sem := make(chan struct{}, 16)
 		var wg sync.WaitGroup
 		for i, r := range a.Requests {
 			wg.Add(1)
-			go func(idx int, method, u string) {
+			go func(idx int, method, rawU string) {
 				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
 				if method == "" {
 					method = http.MethodGet
 				}
+				u := collection.Interpolate(rawU, vars)
 				var an *shrink.Analysis
 				res, err := s.client.Do(ctx, httpclient.Request{
 					Method:          method,
@@ -482,21 +600,23 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 					return xErr
 				})
 				if err != nil {
-					lines[idx] = fmt.Sprintf("ERR  %-6s %s  %s", method, red.RedactURL(u), red.RedactString(err.Error()))
+					failCnt.Add(1)
+					lines[idx] = security.StripANSI(fmt.Sprintf("ERR  %-6s %s  %s", method, red.RedactURL(u), red.RedactString(err.Error())))
 					return
 				}
 				hint := ""
 				if an != nil && an.Schema != "" {
 					hint = an.Schema
 					if len(hint) > 70 {
-						hint = hint[:67] + "..."
+						hint = shrink.SafeUTF8Slice(hint, 67) + "..."
 					}
 				}
-				lines[idx] = fmt.Sprintf("%-3d %4dms ref:%-8s %-6s %s %s", res.Meta.StatusCode, res.Meta.Timings.TotalMs, res.Meta.ID, method, res.Meta.URL, hint)
+				lines[idx] = security.StripANSI(fmt.Sprintf("%-3d %4dms ref:%-14s %-6s %s %s", res.Meta.StatusCode, res.Meta.Timings.TotalMs, res.Meta.ID, method, res.Meta.URL, hint))
 			}(i, r.Method, r.URL)
 		}
 		wg.Wait()
-		return strings.Join(lines, "\n"), false
+		allFailed := int(failCnt.Load()) == len(a.Requests)
+		return red.RedactString(strings.Join(lines, "\n")), allFailed
 
 	default:
 		return "unknown tool: " + name, true
@@ -603,30 +723,30 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "pulse_load",
-			"description": "Run a fast concurrent HTTP latency/error check returning p50/p95/p99 and RPS in 1 line.",
+			"description": "Run a lightweight concurrent HTTP load test and return a 1-line p50/p95/p99/RPS report.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"url"},
 				"properties": map[string]any{
 					"url":         map[string]any{"type": "string", "description": "Target URL"},
 					"method":      map[string]any{"type": "string", "description": "HTTP method (default GET)"},
-					"requests":    map[string]any{"type": "integer", "description": "Total requests (default 50)"},
-					"concurrency": map[string]any{"type": "integer", "description": "Concurrent workers (default 5)"},
+					"requests":    map[string]any{"type": "integer", "description": "Total requests (default 50, max 10000)"},
+					"concurrency": map[string]any{"type": "integer", "description": "Parallel workers (default 5, max 100)"},
 				},
 			},
 		},
 		{
 			"name":        "pulse_batch",
-			"description": "Execute multiple HTTP requests concurrently in a single tool call, returning 1 compact line + cache ref per endpoint.",
+			"description": "Execute multiple HTTP requests in parallel in a single tool call and return 1 compact line per URL.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"requests"},
 				"properties": map[string]any{
 					"requests": map[string]any{
-						"type": "array",
+						"type":        "array",
+						"description": "List of {method, url} objects",
 						"items": map[string]any{
-							"type":     "object",
-							"required": []string{"url"},
+							"type": "object",
 							"properties": map[string]any{
 								"method": map[string]any{"type": "string"},
 								"url":    map[string]any{"type": "string"},

@@ -14,8 +14,11 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,7 +26,10 @@ import (
 const (
 	DefaultAPIBase      = "https://api.github.com/repos/lux0ra/pulse"
 	DefaultDownloadBase = "https://github.com/lux0ra/pulse/releases/download"
+	maxArchiveBytes     = 64 * 1024 * 1024
 )
+
+var semverRe = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9A-Za-z.-]+)?$`)
 
 // Options controls self-update behavior.
 type Options struct {
@@ -61,7 +67,24 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		opts.GOARCH = runtime.GOARCH
 	}
 
-	hc := &http.Client{Timeout: 60 * time.Second}
+	allowHTTP := strings.HasPrefix(opts.APIBase, "http://127.0.0.1") ||
+		strings.HasPrefix(opts.APIBase, "http://localhost") ||
+		strings.HasPrefix(opts.DownloadBase, "http://127.0.0.1") ||
+		strings.HasPrefix(opts.DownloadBase, "http://localhost")
+
+	hc := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !allowHTTP && req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing insecure redirect to %s", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+
 	latestTag, err := fetchLatestTag(ctx, hc, opts.APIBase, opts.CurrentVersion)
 	if err != nil {
 		return nil, err
@@ -69,7 +92,10 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	cur := strings.TrimPrefix(strings.TrimSpace(opts.CurrentVersion), "v")
 	latest := strings.TrimPrefix(strings.TrimSpace(latestTag), "v")
-	upToDate := cur == latest
+	if !semverRe.MatchString(latest) {
+		return nil, fmt.Errorf("invalid release version tag %q", latestTag)
+	}
+	upToDate := compareSemver(cur, latest) >= 0
 
 	res := &Result{
 		CurrentVersion: cur,
@@ -104,7 +130,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	baseURL := strings.TrimRight(opts.DownloadBase, "/") + "/v" + latest
 
 	// 1. Download archive & checksums.txt
-	archiveBytes, err := httpGetBytes(ctx, hc, baseURL+"/"+archiveName, 64*1024*1024)
+	archiveBytes, err := httpGetBytes(ctx, hc, baseURL+"/"+archiveName, maxArchiveBytes)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", archiveName, err)
 	}
@@ -135,6 +161,38 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	res.Updated = true
 	return res, nil
+}
+
+// compareSemver returns -1 if a < b, 0 if a == b, +1 if a > b.
+func compareSemver(a, b string) int {
+	ma := semverRe.FindStringSubmatch(a)
+	mb := semverRe.FindStringSubmatch(b)
+	if ma == nil || mb == nil {
+		if a == b {
+			return 0
+		}
+		return -1
+	}
+	for i := 1; i <= 3; i++ {
+		na, _ := strconv.Atoi(ma[i])
+		nb, _ := strconv.Atoi(mb[i])
+		if na < nb {
+			return -1
+		}
+		if na > nb {
+			return 1
+		}
+	}
+	// Release > prerelease (e.g. 1.0.0 > 1.0.0-rc1).
+	aPre := strings.Contains(a, "-")
+	bPre := strings.Contains(b, "-")
+	if aPre && !bPre {
+		return -1
+	}
+	if !aPre && bPre {
+		return 1
+	}
+	return strings.Compare(a, b)
 }
 
 func fetchLatestTag(ctx context.Context, hc *http.Client, apiBase, curVer string) (string, error) {
@@ -179,15 +237,37 @@ func httpGetBytes(ctx context.Context, hc *http.Client, url string, maxBytes int
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	data, err := readBounded(resp.Body, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("payload exceeds maximum allowed size (%d bytes)", maxBytes)
+	}
+	return data, nil
 }
 
 func verifyChecksum(data []byte, checksums, archiveName string) error {
 	var expected string
 	for _, line := range strings.Split(checksums, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[len(fields)-1] == archiveName {
-			expected = strings.ToLower(fields[0])
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) != 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if name == archiveName {
+			h := strings.ToLower(fields[0])
+			if len(h) == 64 && isHex(h) {
+				expected = h
+			}
 			break
 		}
 	}
@@ -200,6 +280,31 @@ func verifyChecksum(data []byte, checksums, archiveName string) error {
 		return fmt.Errorf("SHA-256 mismatch for %s (got %s, want %s)", archiveName, actual, expected)
 	}
 	return nil
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeArchiveMemberName(rawName, wantName string) bool {
+	cleaned := path.Clean(strings.ReplaceAll(rawName, "\\", "/"))
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return false
+	}
+	// Accept either root binary (`pulse`) or single top-level directory (`pulse_1.0.0/pulse`).
+	if cleaned == wantName {
+		return true
+	}
+	dir, base := path.Split(cleaned)
+	dir = strings.TrimSuffix(dir, "/")
+	return base == wantName && dir != "" && !strings.Contains(dir, "/") && dir != ".."
 }
 
 func extractTarGzBinary(archive []byte, wantName string) ([]byte, error) {
@@ -218,8 +323,8 @@ func extractTarGzBinary(archive []byte, wantName string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if filepath.Base(hdr.Name) == wantName && hdr.Typeflag == tar.TypeReg {
-			return io.ReadAll(io.LimitReader(tr, 64*1024*1024))
+		if (hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA) && isSafeArchiveMemberName(hdr.Name, wantName) {
+			return readBounded(tr, maxArchiveBytes)
 		}
 	}
 	return nil, fmt.Errorf("%s not found in tar.gz archive", wantName)
@@ -231,14 +336,20 @@ func extractZipBinary(archive []byte, wantName string) ([]byte, error) {
 		return nil, err
 	}
 	for _, f := range zr.File {
-		if filepath.Base(f.Name) == wantName {
-			rc, err := f.Open()
-			if err != nil {
-				return nil, err
-			}
-			defer rc.Close()
-			return io.ReadAll(io.LimitReader(rc, 64*1024*1024))
+		mode := f.Mode()
+		if mode.IsDir() || mode&os.ModeSymlink != 0 {
+			continue
 		}
+		if !isSafeArchiveMemberName(f.Name, wantName) {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		data, rErr := readBounded(rc, maxArchiveBytes)
+		_ = rc.Close()
+		return data, rErr
 	}
 	return nil, fmt.Errorf("%s not found in zip archive", wantName)
 }
@@ -248,7 +359,7 @@ func replaceBinary(targetPath string, newBin []byte, goos string) error {
 	tmpFile, err := os.CreateTemp(dir, ".pulse-update-*")
 	if err != nil {
 		if os.IsPermission(err) {
-			return fmt.Errorf("permission denied writing to %s (try: sudo pulse update)", dir)
+			return permErr(dir, goos)
 		}
 		return err
 	}
@@ -268,21 +379,53 @@ func replaceBinary(targetPath string, newBin []byte, goos string) error {
 		_ = tmpFile.Close()
 		return err
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
 
 	if goos == "windows" {
-		oldPath := targetPath + ".old"
+		oldPath := fmt.Sprintf("%s.old.%d", targetPath, os.Getpid())
+		movedOld := false
+		if _, statErr := os.Stat(targetPath); statErr == nil {
+			if err := os.Rename(targetPath, oldPath); err != nil {
+				if os.IsPermission(err) {
+					return permErr(targetPath, goos)
+				}
+				return fmt.Errorf("move old binary aside: %w", err)
+			}
+			movedOld = true
+		}
+		if err := os.Rename(tmpPath, targetPath); err != nil {
+			if movedOld {
+				_ = os.Rename(oldPath, targetPath) // rollback so pulse.exe is never bricked
+			}
+			if os.IsPermission(err) {
+				return permErr(targetPath, goos)
+			}
+			return err
+		}
+		cleanup = false
 		_ = os.Remove(oldPath)
-		_ = os.Rename(targetPath, oldPath)
+		return nil
 	}
+
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		if os.IsPermission(err) {
-			return fmt.Errorf("permission denied replacing %s (try: sudo pulse update)", targetPath)
+			return permErr(targetPath, goos)
 		}
 		return err
 	}
 	cleanup = false
 	return nil
+}
+
+func permErr(path, goos string) error {
+	if goos == "windows" {
+		return fmt.Errorf("permission denied writing to %s (run terminal as Administrator)", path)
+	}
+	return fmt.Errorf("permission denied writing to %s (try: sudo pulse update)", path)
 }

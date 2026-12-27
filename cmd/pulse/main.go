@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	version = "1.0.6"
+	version = "1.1.0"
 	commit  = "local"
 )
 
@@ -151,14 +151,19 @@ func cmdMCP(args []string) int {
 				return usageErr("usage: pulse mcp uninstall <antigravity|codex|claude|all>")
 			}
 			want := strings.ToLower(args[1])
+			matched := false
 			for _, t := range targets {
 				if want == "all" || t.ID == want {
+					matched = true
 					if err := mcp.UninstallClient(t); err != nil {
 						fmt.Fprintf(os.Stderr, "uninstall %s failed: %v\n", t.ID, err)
 						return 1
 					}
 					fmt.Printf("removed pulse MCP from %s (%s)\n", t.Name, t.ConfigPath)
 				}
+			}
+			if !matched {
+				return usageErr("unknown MCP client " + want + " (use: antigravity, codex, claude, all)")
 			}
 			return agent.ExitOK
 		case "config", "snippet":
@@ -177,7 +182,45 @@ func cmdMCP(args []string) int {
 	return agent.ExitOK
 }
 
+func expandEqFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	stop := false
+	for _, a := range args {
+		if stop {
+			out = append(out, a)
+			continue
+		}
+		if a == "--" {
+			stop = true
+			out = append(out, a)
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			if fl, val, ok := strings.Cut(a, "="); ok {
+				out = append(out, fl, val)
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func parseHeaderMode(v string) (shrink.HeaderMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "signal":
+		return shrink.HeadersSignal, true
+	case "all":
+		return shrink.HeadersAll, true
+	case "none":
+		return shrink.HeadersNone, true
+	default:
+		return "", false
+	}
+}
+
 func cmdRequest(defaultMethod string, args []string) int {
+	args = expandEqFlags(args)
 	var (
 		method         = defaultMethod
 		rawURL         string
@@ -419,7 +462,11 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for --headers")
 			}
-			headerMode = shrink.HeaderMode(strings.ToLower(v))
+			hm, valid := parseHeaderMode(v)
+			if !valid {
+				return usageErr("invalid --headers (want signal, all, or none): " + v)
+			}
+			headerMode = hm
 		case a == "--schema":
 			schemaOnly = true
 		case a == "--dom":
@@ -431,11 +478,11 @@ func cmdRequest(defaultMethod string, args []string) int {
 			}
 			pickExpr = v
 		case a == "--diff":
-			v, ok := nextVal()
-			if !ok {
-				diffRef = "@last"
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.Contains(args[i+1], "://") {
+				i++
+				diffRef = args[i]
 			} else {
-				diffRef = v
+				diffRef = "@last"
 			}
 		case a == "--raw":
 			rawOut = true
@@ -497,7 +544,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 		}
 		if security.IsSensitiveHeader(k) {
 			for _, v := range vals {
-				redactor.Register(strings.ToUpper(k), v)
+				redactor.RegisterHeaderSecrets(k, v)
 			}
 		}
 	}
@@ -505,6 +552,14 @@ func cmdRequest(defaultMethod string, args []string) int {
 		for i, v := range vals {
 			vals[i] = collection.Interpolate(v, vars)
 		}
+	}
+	for _, vals := range urlEncoded {
+		for i, v := range vals {
+			vals[i] = collection.Interpolate(v, vars)
+		}
+	}
+	for i := range formFields {
+		formFields[i].Value = collection.Interpolate(formFields[i].Value, vars)
 	}
 
 	var bodyReader io.Reader
@@ -515,11 +570,16 @@ func cmdRequest(defaultMethod string, args []string) int {
 			headers.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
 	} else if hasData {
+		const maxStdinBody = 32 * 1024 * 1024
 		switch {
 		case dataStr == "@-" || dataStr == "-":
-			b, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024*1024))
+			b, err := io.ReadAll(io.LimitReader(os.Stdin, maxStdinBody+1))
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "read stdin:", err)
+				return agent.ExitUsage
+			}
+			if len(b) > maxStdinBody {
+				fmt.Fprintln(os.Stderr, "stdin body exceeds 32MB limit")
 				return agent.ExitUsage
 			}
 			bodyReader = bytes.NewReader(b)
@@ -528,30 +588,29 @@ func cmdRequest(defaultMethod string, args []string) int {
 				headers.Set("Content-Type", "application/json")
 			}
 		case strings.HasPrefix(dataStr, "@"):
-			b, err := os.ReadFile(dataStr[1:])
+			filePath := dataStr[1:]
+			b, err := os.ReadFile(filePath)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "read body file:", err)
 				return agent.ExitUsage
 			}
-			bodyReader = strings.NewReader(collection.Interpolate(string(b), vars))
+			// Avoid corrupting binary files with {{var}} interpolation.
+			if bytes.IndexByte(b, 0) >= 0 {
+				bodyReader = bytes.NewReader(b)
+			} else {
+				expanded := collection.Interpolate(string(b), vars)
+				bodyReader = strings.NewReader(expanded)
+				trim := strings.TrimSpace(expanded)
+				if headers.Get("Content-Type") == "" && (strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[")) {
+					headers.Set("Content-Type", "application/json")
+				}
+			}
 		default:
 			expanded := collection.Interpolate(dataStr, vars)
 			bodyReader = strings.NewReader(expanded)
 			trim := strings.TrimSpace(expanded)
 			if headers.Get("Content-Type") == "" && (strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[")) {
 				headers.Set("Content-Type", "application/json")
-			}
-		}
-	} else if len(formFields) == 0 && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) && !isTerminal(os.Stdin) {
-		// Automatically consume piped stdin on write methods (e.g. `echo '{"a":1}' | pulse post url`).
-		if stat, err := os.Stdin.Stat(); err == nil && (stat.Mode()&os.ModeNamedPipe != 0 || stat.Size() > 0) {
-			b, _ := io.ReadAll(io.LimitReader(os.Stdin, 32*1024*1024))
-			if len(b) > 0 {
-				bodyReader = bytes.NewReader(b)
-				trim := bytes.TrimSpace(b)
-				if headers.Get("Content-Type") == "" && (bytes.HasPrefix(trim, []byte("{")) || bytes.HasPrefix(trim, []byte("["))) {
-					headers.Set("Content-Type", "application/json")
-				}
 			}
 		}
 	}
@@ -590,7 +649,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 	if paginate {
 		pr, err := client.DoPaginated(context.Background(), reqObj, maxPages, st, redactor)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, redactor.RedactString(err.Error()))
+			fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(err.Error())))
 			return agent.ExitNetwork
 		}
 		if jsonOut {
@@ -603,15 +662,24 @@ func cmdRequest(defaultMethod string, args []string) int {
 			}
 			fmt.Println(out)
 		}
+		if failHTTP && pr.LastMeta.StatusCode >= 400 {
+			return agent.ExitHTTP
+		}
 		return agent.ExitOK
 	}
 
 	// Resolve diff baseline before executing request so @last refers to the prior response.
 	var prevRefID string
-	if diffRef != "" && st != nil {
-		if prevMeta, err := st.Resolve(diffRef); err == nil {
-			prevRefID = prevMeta.ID
+	if diffRef != "" {
+		if st == nil {
+			return usageErr("--diff requires cache (cannot combine with --no-cache)")
 		}
+		prevMeta, err := st.Resolve(diffRef)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "diff baseline error:", err)
+			return agent.ExitUsage
+		}
+		prevRefID = prevMeta.ID
 	}
 
 	var analysis *shrink.Analysis
@@ -630,9 +698,9 @@ func cmdRequest(defaultMethod string, args []string) int {
 	if err != nil {
 		var reqErr *httpclient.RequestError
 		if errors.As(err, &reqErr) {
-			fmt.Fprintln(os.Stderr, redactor.RedactString(reqErr.Error()))
+			fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(reqErr.Error())))
 		} else {
-			fmt.Fprintln(os.Stderr, "ERR_TRANSPORT:", redactor.RedactString(err.Error()))
+			fmt.Fprintln(os.Stderr, "ERR_TRANSPORT:", security.StripANSI(redactor.RedactString(err.Error())))
 		}
 		return agent.ExitNetwork
 	}
@@ -667,20 +735,24 @@ func cmdRequest(defaultMethod string, args []string) int {
 	// Semantic diff mode (--diff)
 	if prevRefID != "" && st != nil && res.Cached {
 		fA, metaA, errA := st.OpenBody(prevRefID)
-		fB, metaB, errB := st.OpenBody(res.Meta.ID)
-		if errA == nil && errB == nil {
+		if errA == nil {
 			defer fA.Close()
+		}
+		fB, metaB, errB := st.OpenBody(res.Meta.ID)
+		if errB == nil {
 			defer fB.Close()
+		}
+		if errA == nil && errB == nil {
 			if d, dErr := shrink.Diff(metaA, fA, metaB, fB); dErr == nil {
 				if jsonOut {
 					b, _ := json.Marshal(d)
-					fmt.Println(string(b))
+					fmt.Println(redactor.RedactString(string(b)))
 				} else {
 					out := shrink.FormatDiff(d)
 					if maxTokens > 0 {
 						out, _ = shrink.TruncateToTokens(out, maxTokens, "\n...[truncated]")
 					}
-					redOut := redactor.RedactString(out)
+					redOut := security.WrapUntrusted(redactor.RedactString(out), security.NewNonce())
 					st.RecordSavings(estimateRawResponseTokens(res.Meta), int64(shrink.EstimateTokens(redOut)))
 					fmt.Println(redOut)
 				}
@@ -693,7 +765,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 	}
 
 	// Deduplicate repeated identical schemas on the same endpoint (saves 50-75% tokens on repeat calls).
-	if !schemaOnly && !rawOut && pickExpr == "" && analysis != nil && analysis.Schema != "" && st != nil {
+	if !jsonOut && !schemaOnly && !rawOut && pickExpr == "" && analysis != nil && analysis.Schema != "" && !agent.OmitRedundantSchema(res.Meta, analysis) && st != nil {
 		epKey := snapshot.KeyFromRequest(method, res.Meta.URL)
 		if same, hashID := st.CheckSchemaSeen(epKey, analysis.Schema); same {
 			analysis.Schema = "unchanged (" + hashID + ", use --schema to expand)"
@@ -734,8 +806,10 @@ func estimateRawResponseTokens(meta store.EntryMeta) int64 {
 }
 
 func cmdInspect(args []string) int {
+	args = expandEqFlags(args)
 	var (
 		ref        = "@last"
+		hasRef     = false
 		pickExpr   = ""
 		grepPat    = ""
 		schemaOnly = false
@@ -786,7 +860,11 @@ func cmdInspect(args []string) int {
 			if !ok {
 				return usageErr("missing value for --headers")
 			}
-			headerMode = shrink.HeaderMode(strings.ToLower(v))
+			hm, valid := parseHeaderMode(v)
+			if !valid {
+				return usageErr("invalid --headers (want signal, all, or none): " + v)
+			}
+			headerMode = hm
 		case a == "--max-tokens":
 			v, ok := nextVal()
 			if !ok {
@@ -800,7 +878,11 @@ func cmdInspect(args []string) int {
 		case strings.HasPrefix(a, "-"):
 			return usageErr("unknown flag: " + a)
 		default:
+			if hasRef {
+				return usageErr("unexpected extra argument: " + a)
+			}
 			ref = a
+			hasRef = true
 		}
 	}
 
@@ -828,6 +910,20 @@ func cmdInspect(args []string) int {
 
 	if grepPat != "" {
 		matches, total := shrink.GrepStream(f, grepPat, 30)
+		if jsonOut {
+			cleanMatches := make([]string, len(matches))
+			for i, m := range matches {
+				cleanMatches[i] = security.StripANSI(m)
+			}
+			b, _ := json.Marshal(map[string]any{
+				"ref":     meta.ID,
+				"pattern": grepPat,
+				"total":   total,
+				"matches": cleanMatches,
+			})
+			fmt.Println(string(b))
+			return agent.ExitOK
+		}
 		nonce := security.NewNonce()
 		header := fmt.Sprintf("grep %q in %s (%d matches)", grepPat, meta.ID, total)
 		if len(matches) == 0 {
@@ -866,6 +962,7 @@ func cmdInspect(args []string) int {
 }
 
 func cmdSpec(args []string) int {
+	args = expandEqFlags(args)
 	var (
 		source    string
 		grep      string
@@ -917,6 +1014,9 @@ func cmdSpec(args []string) int {
 		case strings.HasPrefix(a, "-"):
 			return usageErr("unknown flag: " + a)
 		default:
+			if source != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
 			source = a
 		}
 	}
@@ -925,7 +1025,7 @@ func cmdSpec(args []string) int {
 	}
 	doc, err := spec.Load(context.Background(), source)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, security.StripANSI(err.Error()))
 		return agent.ExitUsage
 	}
 	eps := doc.Filter(grep, endpoint)
@@ -951,11 +1051,12 @@ func cmdSpec(args []string) int {
 	if maxTokens > 0 {
 		out, _ = shrink.TruncateToTokens(out, maxTokens, "\n...[truncated, narrow with --grep or --endpoint]")
 	}
-	fmt.Println(out)
+	fmt.Println(security.WrapUntrusted(out, security.NewNonce()))
 	return agent.ExitOK
 }
 
 func cmdGraphQL(args []string) int {
+	args = expandEqFlags(args)
 	var (
 		rawURL     string
 		queryStr   string
@@ -988,9 +1089,11 @@ func cmdGraphQL(args []string) int {
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			if k, val, ok := strings.Cut(v, ":"); ok {
-				headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
+			k, val, ok := strings.Cut(v, ":")
+			if !ok {
+				return usageErr("invalid header (want 'Key: Value'): " + v)
 			}
+			headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
 		case a == "--max-tokens":
 			v, ok := nextVal()
 			if !ok {
@@ -1010,6 +1113,8 @@ func cmdGraphQL(args []string) int {
 				rawURL = a
 			} else if queryStr == "" {
 				queryStr = a
+			} else {
+				return usageErr("unexpected extra argument: " + a)
 			}
 		}
 	}
@@ -1044,7 +1149,7 @@ func cmdGraphQL(args []string) int {
 		}
 		if security.IsSensitiveHeader(k) {
 			for _, v := range vals {
-				redactor.Register(strings.ToUpper(k), v)
+				redactor.RegisterHeaderSecrets(k, v)
 			}
 		}
 	}
@@ -1072,14 +1177,14 @@ func cmdGraphQL(args []string) int {
 		return anErr
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, redactor.RedactString(err.Error()))
+		fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(err.Error())))
 		return agent.ExitNetwork
 	}
 
 	if introspect {
 		compact, err := graphql.CompactIntrospection(rawBuf.Bytes())
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "introspection parse error:", err)
+			fmt.Fprintln(os.Stderr, "introspection parse error:", security.StripANSI(redactor.RedactString(err.Error())))
 			return 1
 		}
 		if maxTokens > 0 {
@@ -1101,6 +1206,7 @@ func cmdGraphQL(args []string) int {
 }
 
 func cmdLoad(args []string) int {
+	args = expandEqFlags(args)
 	var (
 		rawURL      string
 		method      = http.MethodGet
@@ -1153,9 +1259,11 @@ func cmdLoad(args []string) int {
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			if k, val, ok := strings.Cut(v, ":"); ok {
-				headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
+			k, val, ok := strings.Cut(v, ":")
+			if !ok {
+				return usageErr("invalid header (want 'Key: Value'): " + v)
 			}
+			headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
 		case a == "-d" || a == "--data":
 			v, ok := nextVal()
 			if !ok {
@@ -1179,11 +1287,28 @@ func cmdLoad(args []string) int {
 		case strings.HasPrefix(a, "-"):
 			return usageErr("unknown flag: " + a)
 		default:
+			if rawURL != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
 			rawURL = a
 		}
 	}
 	if rawURL == "" {
 		return usageErr("usage: pulse load <url> [-n 50] [-c 5] [-X GET]")
+	}
+	redactor := security.NewRedactor()
+	vars := security.LoadEnv(".", "", redactor)
+	rawURL = collection.Interpolate(rawURL, vars)
+	redactor.RegisterURLSecrets(rawURL)
+	for k, vals := range headers {
+		for i, v := range vals {
+			vals[i] = collection.Interpolate(v, vars)
+		}
+		if security.IsSensitiveHeader(k) {
+			for _, v := range vals {
+				redactor.RegisterHeaderSecrets(k, v)
+			}
+		}
 	}
 	if !strings.Contains(rawURL, "://") {
 		rawURL = "https://" + rawURL
@@ -1199,7 +1324,7 @@ func cmdLoad(args []string) int {
 		Insecure:    insecure,
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(err.Error())))
 		return agent.ExitNetwork
 	}
 	if jsonOut {
@@ -1221,27 +1346,67 @@ func cmdFromCurl(args []string) int {
 		runNow  bool
 		cmdPart []string
 	)
+	// Parse pulse from-curl flags before `--` (and also allow trailing --yaml/--run/--name
+	// when a single quoted curl command string was passed).
+	inCurlTokens := false
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--yaml":
-			asYAML = true
-		case "--run":
-			runNow = true
-		case "--name":
-			if i+1 < len(args) {
+		a := args[i]
+		if a == "--" {
+			cmdPart = append(cmdPart, args[i+1:]...)
+			break
+		}
+		if !inCurlTokens {
+			switch a {
+			case "--yaml":
+				asYAML = true
+				continue
+			case "--run":
+				runNow = true
+				continue
+			case "--name":
+				if i+1 >= len(args) {
+					return usageErr("missing value for --name")
+				}
 				i++
 				stepNm = args[i]
+				continue
 			}
-		default:
-			cmdPart = append(cmdPart, args[i])
+			inCurlTokens = true
 		}
+		// Allow trailing --yaml / --run / --name after a single quoted curl command argument.
+		if len(cmdPart) == 1 && strings.ContainsAny(cmdPart[0], " \t") {
+			switch a {
+			case "--yaml":
+				asYAML = true
+				continue
+			case "--run":
+				runNow = true
+				continue
+			case "--name":
+				if i+1 >= len(args) {
+					return usageErr("missing value for --name")
+				}
+				i++
+				stepNm = args[i]
+				continue
+			}
+		}
+		cmdPart = append(cmdPart, a)
 	}
-	raw := strings.Join(cmdPart, " ")
-	if strings.TrimSpace(raw) == "" && !isTerminal(os.Stdin) {
+
+	var (
+		parsed *curl.Parsed
+		err    error
+	)
+	if len(cmdPart) == 0 && !isTerminal(os.Stdin) {
 		b, _ := io.ReadAll(io.LimitReader(os.Stdin, 1024*1024))
-		raw = string(b)
+		parsed, err = curl.Parse(string(b))
+	} else if len(cmdPart) == 1 {
+		parsed, err = curl.Parse(cmdPart[0])
+	} else {
+		// Multiple argv tokens were already shell-split by the user's shell — do NOT re-join/re-split!
+		parsed, err = curl.ParseTokens(cmdPart)
 	}
-	parsed, err := curl.Parse(raw)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return agent.ExitUsage
@@ -1256,26 +1421,58 @@ func cmdFromCurl(args []string) int {
 		return agent.ExitOK
 	}
 	if runNow {
-		reqArgs := []string{parsed.URL}
+		// Execute directly via httpclient so literal bodies starting with '@' never trigger local file reads!
+		redactor := security.NewRedactor()
+		security.LoadEnv(".", "", redactor)
+		hdrs := make(http.Header)
 		for k, v := range parsed.Headers {
-			reqArgs = append(reqArgs, "-H", k+": "+v)
+			hdrs.Set(k, v)
+			if security.IsSensitiveHeader(k) {
+				redactor.RegisterHeaderSecrets(k, v)
+			}
 		}
+		var bodyReader io.Reader
 		if parsed.Body != "" {
-			reqArgs = append(reqArgs, "-d", parsed.Body)
+			bodyReader = strings.NewReader(parsed.Body)
+			trim := strings.TrimSpace(parsed.Body)
+			if hdrs.Get("Content-Type") == "" && (strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[")) {
+				hdrs.Set("Content-Type", "application/json")
+			}
 		}
-		if parsed.BasicAuth != "" {
-			reqArgs = append(reqArgs, "-u", parsed.BasicAuth)
+		st, _ := store.Open("")
+		client := httpclient.NewClient()
+		var analysis *shrink.Analysis
+		res, doErr := client.Do(context.Background(), httpclient.Request{
+			Method:          parsed.Method,
+			URL:             parsed.URL,
+			Headers:         hdrs,
+			Body:            bodyReader,
+			BasicAuth:       parsed.BasicAuth,
+			ProxyURL:        parsed.ProxyURL,
+			FollowRedirects: true,
+			Insecure:        parsed.Insecure,
+		}, st, redactor, func(meta store.EntryMeta, body io.Reader) error {
+			a, aErr := shrink.Analyze(meta, body, shrink.Options{MaxTokens: 400})
+			analysis = a
+			return aErr
+		})
+		if doErr != nil {
+			fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(doErr.Error())))
+			return agent.ExitNetwork
 		}
-		if parsed.Insecure {
-			reqArgs = append(reqArgs, "-k")
+		out := redactor.RedactString(agent.FormatResponse(res.Meta, analysis, agent.FormatOptions{MaxTokens: 400}))
+		if st != nil {
+			st.RecordSavings(estimateRawResponseTokens(res.Meta), int64(shrink.EstimateTokens(out)))
 		}
-		return cmdRequest(parsed.Method, reqArgs)
+		fmt.Println(out)
+		return agent.ExitOK
 	}
 	fmt.Println(parsed.ToPulseCommand())
 	return agent.ExitOK
 }
 
 func cmdDiff(args []string) int {
+	args = expandEqFlags(args)
 	var (
 		refs      []string
 		maxTokens = 400
@@ -1341,11 +1538,12 @@ func cmdDiff(args []string) int {
 	if maxTokens > 0 {
 		out, _ = shrink.TruncateToTokens(out, maxTokens, "\n...[truncated]")
 	}
-	fmt.Println(out)
+	fmt.Println(security.WrapUntrusted(out, security.NewNonce()))
 	return agent.ExitOK
 }
 
 func cmdRun(args []string) int {
+	args = expandEqFlags(args)
 	var (
 		target    string
 		envName   string
@@ -1410,6 +1608,9 @@ func cmdRun(args []string) int {
 		case strings.HasPrefix(a, "-"):
 			return usageErr("unknown flag: " + a)
 		default:
+			if target != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
 			target = a
 		}
 	}
@@ -1439,6 +1640,7 @@ func cmdRun(args []string) int {
 	st, _ := store.Open("")
 	client := httpclient.NewClient()
 	anyFailed := false
+	var jsonReports []*collection.RunReport
 	for _, f := range files {
 		col, err := collection.Load(f)
 		if err != nil {
@@ -1456,24 +1658,32 @@ func cmdRun(args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return agent.ExitNetwork
 		}
-		repOut := agent.FormatRunReport(rep, verbose, agent.FormatOptions{
-			MaxTokens: maxTokens,
-			JSONOut:   jsonOut,
-		})
-		if st != nil {
-			var rawSum int64
-			for _, step := range rep.Steps {
-				rawSum += estimateRawResponseTokens(step.Meta)
+		if jsonOut && len(files) > 1 {
+			jsonReports = append(jsonReports, rep)
+		} else {
+			repOut := agent.FormatRunReport(rep, verbose, agent.FormatOptions{
+				MaxTokens: maxTokens,
+				JSONOut:   jsonOut,
+			})
+			if st != nil {
+				var rawSum int64
+				for _, step := range rep.Steps {
+					rawSum += estimateRawResponseTokens(step.Meta)
+				}
+				st.RecordSavings(rawSum, int64(shrink.EstimateTokens(repOut)))
 			}
-			st.RecordSavings(rawSum, int64(shrink.EstimateTokens(repOut)))
+			fmt.Println(repOut)
 		}
-		fmt.Println(repOut)
 		if rep.Failed > 0 {
 			anyFailed = true
 			if failFast {
 				break
 			}
 		}
+	}
+	if jsonOut && len(files) > 1 {
+		b, _ := json.Marshal(jsonReports)
+		fmt.Println(string(b))
 	}
 	if anyFailed {
 		return agent.ExitAssert
@@ -1482,6 +1692,7 @@ func cmdRun(args []string) int {
 }
 
 func cmdHistory(args []string) int {
+	args = expandEqFlags(args)
 	if len(args) > 0 && strings.EqualFold(args[0], "clear") {
 		st, err := store.Open("")
 		if err != nil {
@@ -1511,6 +1722,8 @@ func cmdHistory(args []string) int {
 			limit = n
 		case "--json":
 			jsonOut = true
+		default:
+			return usageErr("unknown flag or argument for history: " + args[i])
 		}
 	}
 	st, err := store.Open("")
@@ -1528,6 +1741,7 @@ func cmdHistory(args []string) int {
 }
 
 func cmdStats(args []string) int {
+	args = expandEqFlags(args)
 	st, err := store.Open("")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -1541,7 +1755,15 @@ func cmdStats(args []string) int {
 		fmt.Println("token stats reset (history preserved)")
 		return agent.ExitOK
 	}
-	jsonOut := len(args) > 0 && args[0] == "--json"
+	jsonOut := false
+	for _, a := range args {
+		switch a {
+		case "--json":
+			jsonOut = true
+		default:
+			return usageErr("unknown flag or argument for stats: " + a)
+		}
+	}
 	ts := st.ReadStats()
 	if jsonOut {
 		b, _ := json.Marshal(ts)
@@ -1554,14 +1776,15 @@ func cmdStats(args []string) int {
 }
 
 func cmdBatch(args []string) int {
+	args = expandEqFlags(args)
 	type item struct {
 		method string
 		url    string
 	}
 	var (
-		items   []item
-		headers = make(http.Header)
-		timeout = httpclient.DefaultTimeout
+		items    []item
+		headers  = make(http.Header)
+		timeout  = httpclient.DefaultTimeout
 		insecure bool
 		jsonOut  bool
 	)
@@ -1573,17 +1796,21 @@ func cmdBatch(args []string) int {
 				return usageErr("missing value for " + a)
 			}
 			i++
-			if k, v, ok := strings.Cut(args[i], ":"); ok {
-				headers.Add(strings.TrimSpace(k), strings.TrimSpace(v))
+			k, v, ok := strings.Cut(args[i], ":")
+			if !ok {
+				return usageErr("invalid header (want 'Key: Value'): " + args[i])
 			}
+			headers.Add(strings.TrimSpace(k), strings.TrimSpace(v))
 		case a == "--timeout":
 			if i+1 >= len(args) {
 				return usageErr("missing value for --timeout")
 			}
 			i++
-			if d, err := time.ParseDuration(args[i]); err == nil {
-				timeout = d
+			d, err := time.ParseDuration(args[i])
+			if err != nil {
+				return usageErr("invalid --timeout: " + err.Error())
 			}
+			timeout = d
 		case a == "-k" || a == "--insecure":
 			insecure = true
 		case a == "--json":
@@ -1612,7 +1839,7 @@ func cmdBatch(args []string) int {
 		}
 		if security.IsSensitiveHeader(k) {
 			for _, v := range vals {
-				redactor.Register(strings.ToUpper(k), v)
+				redactor.RegisterHeaderSecrets(k, v)
 			}
 		}
 	}
@@ -1634,11 +1861,14 @@ func cmdBatch(args []string) int {
 	var wg sync.WaitGroup
 	var rawTokTotal int64
 	var mu sync.Mutex
+	sem := make(chan struct{}, 16)
 
 	for idx, it := range items {
 		wg.Add(1)
 		go func(i int, target item) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			u := collection.Interpolate(target.url, vars)
 			var an *shrink.Analysis
 			res, err := client.Do(context.Background(), httpclient.Request{
@@ -1654,7 +1884,11 @@ func cmdBatch(args []string) int {
 				return aErr
 			})
 			if err != nil {
-				results[i] = result{Method: target.method, URL: redactor.RedactURL(u), Err: redactor.RedactString(err.Error())}
+				results[i] = result{
+					Method: target.method,
+					URL:    redactor.RedactURL(u),
+					Err:    security.StripANSI(redactor.RedactString(err.Error())),
+				}
 				return
 			}
 			hint := ""
@@ -1668,7 +1902,7 @@ func cmdBatch(args []string) int {
 					hint = strings.ReplaceAll(an.Text, "\n", " ")
 				}
 				if len(hint) > 80 {
-					hint = hint[:77] + "..."
+					hint = shrink.SafeUTF8Slice(hint, 77) + "..."
 				}
 			}
 			results[i] = result{
@@ -1687,24 +1921,37 @@ func cmdBatch(args []string) int {
 	}
 	wg.Wait()
 
+	anyErr := false
+	for _, r := range results {
+		if r.Err != "" {
+			anyErr = true
+			break
+		}
+	}
+
 	if jsonOut {
 		b, _ := json.Marshal(results)
-		fmt.Println(string(b))
+		finalJSON := redactor.RedactString(string(b))
+		if st != nil {
+			st.RecordSavings(rawTokTotal, int64(shrink.EstimateTokens(finalJSON)))
+		}
+		fmt.Println(finalJSON)
+		if anyErr {
+			return agent.ExitNetwork
+		}
 		return agent.ExitOK
 	}
 
 	var out strings.Builder
-	anyErr := false
 	for i, r := range results {
 		if i > 0 {
 			out.WriteByte('\n')
 		}
 		if r.Err != "" {
-			anyErr = true
 			fmt.Fprintf(&out, "ERR  %-6s %s  %s", r.Method, r.URL, r.Err)
 			continue
 		}
-		fmt.Fprintf(&out, "%-3d  %4dms  ref:%-8s  %-6s %s  %s", r.Status, r.Ms, r.Ref, r.Method, r.URL, r.Summary)
+		fmt.Fprintf(&out, "%-3d  %4dms  ref:%-14s  %-6s %s  %s", r.Status, r.Ms, r.Ref, r.Method, r.URL, r.Summary)
 	}
 	finalOut := redactor.RedactString(out.String())
 	if st != nil {

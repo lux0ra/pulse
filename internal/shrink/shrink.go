@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -69,10 +70,11 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		}
 		raw, _ := io.ReadAll(io.LimitReader(br, int64(maxBytes)+1))
 		if len(raw) > maxBytes {
-			raw = raw[:maxBytes]
+			res.Text = SafeUTF8Slice(string(raw), maxBytes)
 			res.Truncated = true
+		} else {
+			res.Text = string(raw)
 		}
-		res.Text = string(raw)
 		return res, nil
 	}
 
@@ -93,6 +95,10 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 			res.Kind = "text"
 			res.Text = readTextPreview(bytes.NewReader(peek), 1200)
 			res.ErrorHint = "malformed JSON: " + err.Error()
+			return res, nil
+		}
+		if sum.RootKind == "empty" {
+			res.Kind = "empty"
 			return res, nil
 		}
 		res.Schema = sum.Schema
@@ -130,7 +136,11 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		if mime == "" {
 			mime = "application/octet-stream"
 		}
-		res.Text = fmt.Sprintf("<binary: %s, size=%s>", mime, humanBytes(meta.BodySize))
+		size := meta.BodySize
+		if size == 0 {
+			size, _ = io.Copy(io.Discard, br)
+		}
+		res.Text = fmt.Sprintf("<binary: %s, size=%s>", mime, humanBytes(size))
 		return res, nil
 
 	default: // text, xml, plain
@@ -148,7 +158,10 @@ func detectKind(contentType string, peek []byte) string {
 	switch {
 	case strings.Contains(contentType, "text/event-stream"):
 		return "sse"
-	case strings.Contains(contentType, "ndjson"), strings.Contains(contentType, "x-json-stream"):
+	case strings.Contains(contentType, "ndjson"),
+		strings.Contains(contentType, "x-json-stream"),
+		strings.Contains(contentType, "jsonl"),
+		strings.Contains(contentType, "json-lines"):
 		return "ndjson"
 	case strings.Contains(contentType, "json"):
 		return "json"
@@ -203,42 +216,150 @@ func readTextPreview(r io.Reader, maxChars int) string {
 	buf, _ := io.ReadAll(io.LimitReader(r, int64(maxChars)+1))
 	s := strings.TrimSpace(string(buf))
 	if len(buf) > maxChars {
-		s = safeUTF8Slice(s, maxChars) + "..."
+		s = SafeUTF8Slice(s, maxChars) + "..."
 	}
 	return s
 }
 
-// GrepStream searches a cached body line-by-line in O(1) memory, returning up to maxMatches hits.
+// GrepStream searches a cached body in O(1) memory, handling arbitrarily long lines
+// (including >1MB minified single-line JSON) without hitting bufio.Scanner limits.
 func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
 	if maxMatches <= 0 {
 		maxMatches = 20
 	}
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 16*1024), 1024*1024)
+	if pattern == "" {
+		return nil, 0
+	}
+	br := bufio.NewReaderSize(r, 64*1024)
 	lowerPat := strings.ToLower(pattern)
+	patLen := len(lowerPat)
+
 	var matches []string
 	total := 0
-	lineNum := 0
-	for sc.Scan() {
-		lineNum++
-		line := sc.Text()
-		if strings.Contains(strings.ToLower(line), lowerPat) {
-			total++
-			if len(matches) < maxMatches {
-				trimmed := strings.TrimSpace(line)
-				if len(trimmed) > 200 {
-					trimmed = safeUTF8Slice(trimmed, 196) + "..."
+	lineNum := 1
+	const chunkSize = 64 * 1024
+	const snippetContext = 80
+	overlap := patLen + snippetContext
+	if overlap < 128 {
+		overlap = 128
+	}
+
+	var carry []byte
+	buf := make([]byte, chunkSize)
+	for {
+		n, err := br.Read(buf)
+		if n > 0 {
+			data := buf[:n]
+			// Process newline-delimited segments; handle arbitrarily long lines via sliding window.
+			for len(data) > 0 {
+				nl := bytes.IndexByte(data, '\n')
+				var seg []byte
+				endedLine := false
+				if nl >= 0 {
+					seg = data[:nl]
+					data = data[nl+1:]
+					endedLine = true
+				} else {
+					seg = data
+					data = nil
 				}
-				matches = append(matches, fmt.Sprintf("L%d: %s", lineNum, trimmed))
+
+				combined := append(carry, seg...)
+				carry = nil
+
+				if endedLine {
+					lineStr := strings.TrimRight(string(combined), "\r")
+					if idx := strings.Index(strings.ToLower(lineStr), lowerPat); idx >= 0 {
+						total++
+						if len(matches) < maxMatches {
+							matches = append(matches, fmt.Sprintf("L%d: %s", lineNum, formatGrepSnippet(lineStr, idx, patLen)))
+						}
+					}
+					lineNum++
+				} else {
+					// Partial very long line: search complete chunks while keeping overlap for boundary matches.
+					if len(combined) > chunkSize {
+						searchArea := string(combined)
+						lowerArea := strings.ToLower(searchArea)
+						pos := 0
+						for {
+							idx := strings.Index(lowerArea[pos:], lowerPat)
+							if idx < 0 {
+								break
+							}
+							absIdx := pos + idx
+							// Only emit matches that won't be re-found in the carried tail.
+							if absIdx < len(combined)-overlap {
+								total++
+								if len(matches) < maxMatches {
+									matches = append(matches, fmt.Sprintf("L%d: %s", lineNum, formatGrepSnippet(searchArea, absIdx, patLen)))
+								}
+							}
+							pos = absIdx + patLen
+						}
+						tailStart := len(combined) - overlap
+						if tailStart < 0 {
+							tailStart = 0
+						}
+						carry = append(carry[:0], combined[tailStart:]...)
+					} else {
+						carry = append(carry[:0], combined...)
+					}
+				}
 			}
+		}
+		if err != nil {
+			if len(carry) > 0 {
+				lineStr := strings.TrimRight(string(carry), "\r")
+				if idx := strings.Index(strings.ToLower(lineStr), lowerPat); idx >= 0 {
+					total++
+					if len(matches) < maxMatches {
+						matches = append(matches, fmt.Sprintf("L%d: %s", lineNum, formatGrepSnippet(lineStr, idx, patLen)))
+					}
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			break
 		}
 	}
 	return matches, total
 }
 
+func formatGrepSnippet(line string, matchIdx, patLen int) string {
+	trimmed := strings.TrimSpace(line)
+	if len(trimmed) <= 200 {
+		return trimmed
+	}
+	// Center snippet around matchIdx so huge minified JSON lines still show the match!
+	start := matchIdx - 70
+	if start < 0 {
+		start = 0
+	}
+	// Advance start to valid UTF-8 boundary.
+	for start < len(line) && (line[start]&0xC0) == 0x80 {
+		start++
+	}
+	end := matchIdx + patLen + 110
+	if end > len(line) {
+		end = len(line)
+	}
+	snippet := SafeUTF8Slice(line[start:end], end-start)
+	snippet = strings.TrimSpace(snippet)
+	if start > 0 {
+		snippet = "..." + snippet
+	}
+	if end < len(line) {
+		snippet += "..."
+	}
+	return snippet
+}
+
 // FormatPickedCompact renders flat arrays of homogeneous objects as a token-efficient
 // pipe-delimited table (saving 45-60% tokens over repeated JSON keys/quotes) while
-// falling back to compact JSON for scalars, single objects, or deeply nested structures.
+// falling back to compact JSON for scalars, single objects, values with '|'/long cells,
+// or deeply nested structures so picked data is never silently truncated or mangled.
 func FormatPickedCompact(val any) string {
 	arr, ok := val.([]any)
 	if ok && len(arr) >= 2 {
@@ -262,9 +383,13 @@ func tryFormatTable(arr []any) (string, bool) {
 		}
 		for k, v := range m {
 			// Only use table mode for flat scalar cells so nothing loses structure.
-			switch v.(type) {
+			switch x := v.(type) {
 			case map[string]any, []any:
 				return "", false
+			case string:
+				if len(x) > 80 || strings.ContainsAny(x, "|\n\r") {
+					return "", false
+				}
 			}
 			colSet[k] = true
 		}
@@ -299,13 +424,7 @@ func tryFormatTable(arr []any) (string, bool) {
 				b.WriteString("-")
 				continue
 			}
-			s := fmt.Sprint(v)
-			s = strings.ReplaceAll(s, "\n", " ")
-			s = strings.ReplaceAll(s, "|", "/")
-			if len(s) > 64 {
-				s = safeUTF8Slice(s, 61) + "..."
-			}
-			b.WriteString(s)
+			b.WriteString(fmt.Sprint(v))
 		}
 	}
 	return b.String(), true

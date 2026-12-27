@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -117,7 +118,7 @@ func Diff(metaA store.EntryMeta, bodyA io.Reader, metaB store.EntryMeta, bodyB i
 		diffJSON("$", valA, valB, &diffs, &omitted)
 		res.BodyDiffs = diffs
 		res.Omitted = omitted
-		res.Same = len(res.MetaDiffs) == 0 && len(res.BodyDiffs) == 0
+		res.Same = len(res.MetaDiffs) == 0 && len(res.BodyDiffs) == 0 && res.Omitted == 0
 		return res, nil
 	}
 
@@ -151,7 +152,7 @@ func Diff(metaA store.EntryMeta, bodyA io.Reader, metaB store.EntryMeta, bodyB i
 			res.BodyDiffs = append(res.BodyDiffs, fmt.Sprintf("~ L%d: %s -> %s", i+1, collapseString(la), collapseString(lb)))
 		}
 	}
-	res.Same = len(res.MetaDiffs) == 0 && len(res.BodyDiffs) == 0
+	res.Same = len(res.MetaDiffs) == 0 && len(res.BodyDiffs) == 0 && res.Omitted == 0
 	return res, nil
 }
 
@@ -210,13 +211,28 @@ func diffJSON(path string, a, b any, diffs *[]string, omitted *int) {
 		if len(vb) < minLen {
 			minLen = len(vb)
 		}
-		// Compare up to first 25 items element-wise to avoid O(N) noise on huge lists.
+		// Compare up to first 25 items element-wise; scan remaining items so late diffs are never missed.
 		limit := minLen
 		if limit > 25 {
 			limit = 25
 		}
 		for i := 0; i < limit; i++ {
 			diffJSON(fmt.Sprintf("%s[%d]", path, i), va[i], vb[i], diffs, omitted)
+		}
+		if minLen > limit {
+			lateDiffs := 0
+			firstDiffIdx := -1
+			for i := limit; i < minLen; i++ {
+				if !reflect.DeepEqual(va[i], vb[i]) {
+					if firstDiffIdx < 0 {
+						firstDiffIdx = i
+					}
+					lateDiffs++
+				}
+			}
+			if lateDiffs > 0 {
+				record(fmt.Sprintf("~ %s[%d..%d]: %d element(s) differ (first at [%d])", path, limit, minLen-1, lateDiffs, firstDiffIdx))
+			}
 		}
 		if len(vb) > len(va) {
 			added := len(vb) - len(va)
@@ -228,7 +244,7 @@ func diffJSON(path string, a, b any, diffs *[]string, omitted *int) {
 		}
 
 	default:
-		if fmt.Sprint(a) != fmt.Sprint(b) {
+		if reflect.TypeOf(a) != reflect.TypeOf(b) || fmt.Sprint(a) != fmt.Sprint(b) {
 			record(fmt.Sprintf("~ %s: %s -> %s", path, compactAny(a), compactAny(b)))
 		}
 	}
@@ -245,7 +261,7 @@ func compactAny(v any) string {
 		}
 		s := string(b)
 		if len(s) > 100 {
-			return safeUTF8Slice(s, 96) + "..."
+			return SafeUTF8Slice(s, 96) + "..."
 		}
 		return s
 	default:

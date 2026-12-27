@@ -1,6 +1,7 @@
 package shrink
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -185,5 +186,49 @@ func TestHTMLToDOMFoldsRepeatedCardsAndKeepsSelectors(t *testing.T) {
 		if !strings.Contains(dom, want) {
 			t.Fatalf("expected %q in DOM skeleton, got:\n%s", want, dom)
 		}
+	}
+}
+
+func TestAuditShrinkRegressions(t *testing.T) {
+	// 1. TruncateToTokens must terminate immediately on non-UTF-8 continuation bytes (0x80..0xBF).
+	nonUTF8 := strings.Repeat("\x80\x9f\xbf", 40) + " tail"
+	out, trunc := TruncateToTokens(nonUTF8, 10, "...")
+	if !trunc || out == "" {
+		t.Fatalf("expected truncation on non-UTF-8 payload, got trunc=%v out=%q", trunc, out)
+	}
+
+	// 2. GrepStream handles >1.2MB single-line minified JSON without bufio.ErrTooLong.
+	hugeLine := `{"pad":"` + strings.Repeat("a", 1_200_000) + `","needle":"FOUND_ME_999"}`
+	matches, total := GrepStream(strings.NewReader(hugeLine), "FOUND_ME_999", 5)
+	if total != 1 || len(matches) != 1 || !strings.Contains(matches[0], "FOUND_ME_999") {
+		t.Fatalf("GrepStream failed on >1MB line: total=%d matches=%v", total, matches)
+	}
+
+	// 3. HTMLToDOM works on valid HTML5 omitting </head>.
+	html5 := `<!doctype html><html><head><title>Hi</title><meta charset="utf-8"><body><main id="app"><h1>Hello HTML5</h1></main></body></html>`
+	dom := HTMLToDOM(strings.NewReader(html5), 2000)
+	if !strings.Contains(dom, "main#app") || !strings.Contains(dom, "Hello HTML5") {
+		t.Fatalf("HTMLToDOM dropped body on omitted </head>:\n%s", dom)
+	}
+
+	// 4. Semantic Diff detects array diffs past index 25 AND primitive type changes (42 vs "42").
+	var arrA, arrB []int
+	for i := 0; i < 30; i++ {
+		arrA = append(arrA, i)
+		arrB = append(arrB, i)
+	}
+	arrB[27] = 9999
+	ba, _ := json.Marshal(map[string]any{"id": 42, "items": arrA})
+	bb, _ := json.Marshal(map[string]any{"id": "42", "items": arrB})
+	d, err := Diff(store.EntryMeta{ID: "r_a", StatusCode: 200}, bytes.NewReader(ba), store.EntryMeta{ID: "r_b", StatusCode: 200}, bytes.NewReader(bb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Same {
+		t.Fatalf("expected diff to detect type change and index 27 change, got Same=true")
+	}
+	joined := FormatDiff(d)
+	if !strings.Contains(joined, "$.id") || !strings.Contains(joined, "first at [27]") {
+		t.Fatalf("missing expected diffs:\n%s", joined)
 	}
 }

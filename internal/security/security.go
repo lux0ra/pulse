@@ -4,20 +4,42 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // sensitiveKeySubstrings marks env var names whose values are treated as secrets automatically.
 var sensitiveKeySubstrings = []string{
 	"KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CREDENTIAL", "PRIVATE", "COOKIE", "JWT", "SIGNING",
+}
+
+// nonSecretKeySuffixes prevents auto-registering benign config/metadata env vars as secrets.
+var nonSecretKeySuffixes = []string{
+	"_URL", "_URI", "_HOST", "_DOMAIN", "_TYPE", "_METHOD", "_FORMAT", "_PATH",
+	"_FILE", "_DIR", "_SOCK", "_ALG", "_ISSUER", "_EXPIRES", "_TTL", "_ENABLED",
+	"_HEADER", "_NAME", "_PREFIX", "_ID", "_PORT", "_MODE", "_VERSION", "_TIMEOUT",
+	"_COUNT", "_ENDPOINT", "_SCOPE", "_REGION", "_REALM", "_AUDIENCE",
+}
+
+var nonSecretExactKeys = map[string]bool{
+	"SSH_AUTH_SOCK": true,
+	"PUBLIC_KEY":    true,
+	"SSH_PUBLIC_KEY": true,
+	"GPG_KEY_ID":    true,
 }
 
 // sensitiveHeaders lists HTTP headers whose values are always masked in output and cache.
@@ -34,37 +56,66 @@ var sensitiveHeaders = map[string]bool{
 	"api-key":             true,
 	"apikey":              true,
 	"x-access-token":      true,
+	"private-token":       true,
+	"x-vault-token":       true,
+	"x-github-token":      true,
+	"x-amz-security-token": true,
+	"x-secret-key":        true,
+	"ocp-apim-subscription-key": true,
+}
+
+var sensitiveHeaderSubstrings = []string{
+	"token", "secret", "api-key", "apikey", "cookie", "passwd", "password",
+	"credential", "private-key", "session-id", "auth",
 }
 
 // sensitiveQueryParams lists URL query parameter names whose values are masked.
 var sensitiveQueryParams = map[string]bool{
-	"api_key":      true,
-	"apikey":       true,
-	"token":        true,
-	"access_token": true,
-	"secret":       true,
-	"password":     true,
-	"passwd":       true,
-	"pwd":          true,
-	"key":          true,
-	"sig":          true,
-	"signature":    true,
-	"auth":         true,
-	"client_secret": true,
+	"api_key":              true,
+	"api-key":              true,
+	"apikey":               true,
+	"token":                true,
+	"access_token":         true,
+	"access-token":         true,
+	"refresh_token":        true,
+	"id_token":             true,
+	"session_token":        true,
+	"oauth_token":          true,
+	"oauth_signature":      true,
+	"secret":               true,
+	"secret_key":           true,
+	"private_key":          true,
+	"password":             true,
+	"passwd":               true,
+	"pwd":                  true,
+	"key":                  true,
+	"sig":                  true,
+	"signature":            true,
+	"auth":                 true,
+	"bearer":               true,
+	"jwt":                  true,
+	"client_secret":        true,
+	"x-amz-signature":      true,
+	"x-amz-security-token": true,
+	"x-amz-credential":     true,
+	"x-goog-signature":     true,
 }
 
 type secretEntry struct {
 	name  string
 	value string
+	valB  []byte
+	replB []byte
 }
 
 // Redactor scrubs registered secret values, sensitive headers, and sensitive query params
 // before data is emitted to stdout/stderr or written to disk cache.
 type Redactor struct {
-	mu      sync.RWMutex
-	entries []secretEntry
-	maxLen  int
-	sorted  bool
+	mu       sync.RWMutex
+	entries  []secretEntry
+	maxLen   int
+	dirty    bool
+	replacer *strings.Replacer
 }
 
 // NewRedactor creates an empty Redactor.
@@ -72,10 +123,29 @@ func NewRedactor() *Redactor {
 	return &Redactor{}
 }
 
-// Register adds a secret value to be masked. Very short values (<6 chars) are ignored
-// to avoid mangling common JSON/text tokens.
+// Register adds a secret value to be masked (plus its JSON-escaped and URL-encoded forms when distinct).
+// Very short values (<6 chars) are ignored to avoid mangling common JSON/text tokens.
 func (r *Redactor) Register(name, value string) {
 	if r == nil || len(value) < 6 {
+		return
+	}
+	r.registerLiteral(name, value)
+
+	// Also register JSON-escaped form (e.g. quotes, backslashes, <, >, &) when distinct.
+	if jb, err := json.Marshal(value); err == nil && len(jb) > 2 {
+		escaped := string(jb[1 : len(jb)-1])
+		if escaped != value && len(escaped) >= 6 {
+			r.registerLiteral(name, escaped)
+		}
+	}
+	// Also register URL-encoded form when distinct.
+	if ue := url.QueryEscape(value); ue != value && len(ue) >= 6 {
+		r.registerLiteral(name, ue)
+	}
+}
+
+func (r *Redactor) registerLiteral(name, value string) {
+	if len(value) < 6 {
 		return
 	}
 	r.mu.Lock()
@@ -85,59 +155,182 @@ func (r *Redactor) Register(name, value string) {
 			return
 		}
 	}
-	r.entries = append(r.entries, secretEntry{name: name, value: value})
+	repl := "[REDACTED:" + name + "]"
+	r.entries = append(r.entries, secretEntry{
+		name:  name,
+		value: value,
+		valB:  []byte(value),
+		replB: []byte(repl),
+	})
 	if len(value) > r.maxLen {
 		r.maxLen = len(value)
 	}
-	r.sorted = false
+	r.dirty = true
 }
 
-func (r *Redactor) snapshot() ([]secretEntry, int) {
+// RegisterHeaderSecrets extracts and registers secret values from sensitive HTTP headers
+// (e.g. Bearer tokens, Basic credentials, individual Cookie values).
+func (r *Redactor) RegisterHeaderSecrets(headerName, headerVal string) {
+	if r == nil || headerVal == "" {
+		return
+	}
+	tag := strings.ToUpper(strings.ReplaceAll(headerName, "-", "_"))
+	r.Register(tag, headerVal)
+
+	lk := strings.ToLower(headerName)
+	if lk == "authorization" || lk == "proxy-authorization" {
+		parts := strings.Fields(headerVal)
+		if len(parts) >= 2 {
+			tok := strings.Join(parts[1:], " ")
+			r.Register(tag, tok)
+			if strings.EqualFold(parts[0], "basic") {
+				if dec, err := base64.StdEncoding.DecodeString(parts[1]); err == nil {
+					decStr := string(dec)
+					r.Register(tag, decStr)
+					if _, pass, ok := strings.Cut(decStr, ":"); ok {
+						r.Register(tag, pass)
+					}
+				}
+			}
+		}
+		return
+	}
+	if lk == "cookie" || lk == "set-cookie" {
+		for _, part := range strings.Split(headerVal, ";") {
+			part = strings.TrimSpace(part)
+			k, v, ok := strings.Cut(part, "=")
+			if !ok {
+				continue
+			}
+			kl := strings.ToLower(strings.TrimSpace(k))
+			switch kl {
+			case "path", "domain", "expires", "max-age", "samesite", "priority":
+				continue
+			}
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			if len(v) >= 6 {
+				r.Register("COOKIE", v)
+			}
+		}
+	}
+}
+
+// RegisterURLSecrets extracts and registers credentials and sensitive query/fragment tokens from a URL.
+func (r *Redactor) RegisterURLSecrets(rawURL string) {
+	if r == nil || rawURL == "" {
+		return
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	if u.User != nil {
+		if pass, ok := u.User.Password(); ok && len(pass) >= 6 {
+			r.Register("URL_PASS", pass)
+		} else if user := u.User.Username(); len(user) >= 6 && !ok {
+			r.Register("URL_USER", user)
+		} else if ok && pass == "" && len(u.User.Username()) >= 6 {
+			r.Register("URL_TOKEN", u.User.Username())
+		}
+	}
+	if u.RawQuery != "" {
+		for k, vals := range u.Query() {
+			if isSensitiveQueryParam(k) {
+				for _, v := range vals {
+					r.Register("QUERY_"+strings.ToUpper(k), v)
+				}
+			}
+		}
+	}
+	if u.Fragment != "" && strings.Contains(u.Fragment, "=") {
+		if fq, err := url.ParseQuery(u.Fragment); err == nil {
+			for k, vals := range fq {
+				if isSensitiveQueryParam(k) {
+					for _, v := range vals {
+						r.Register("FRAG_"+strings.ToUpper(k), v)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (r *Redactor) snapshot() ([]secretEntry, int, *strings.Replacer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.sorted && len(r.entries) > 1 {
-		sort.Slice(r.entries, func(i, j int) bool {
-			return len(r.entries[i].value) > len(r.entries[j].value)
-		})
-		r.sorted = true
+	if r.dirty {
+		if len(r.entries) > 1 {
+			sort.Slice(r.entries, func(i, j int) bool {
+				return len(r.entries[i].value) > len(r.entries[j].value)
+			})
+		}
+		if len(r.entries) > 0 {
+			oldnew := make([]string, 0, len(r.entries)*2)
+			for _, e := range r.entries {
+				oldnew = append(oldnew, e.value, string(e.replB))
+			}
+			r.replacer = strings.NewReplacer(oldnew...)
+		} else {
+			r.replacer = nil
+		}
+		r.dirty = false
 	}
 	cp := make([]secretEntry, len(r.entries))
 	copy(cp, r.entries)
-	return cp, r.maxLen
+	return cp, r.maxLen, r.replacer
 }
 
-// RedactString replaces all registered secret values in s.
+// RedactString replaces all registered secret values in s in a single non-recursive pass.
 func (r *Redactor) RedactString(s string) string {
 	if r == nil || s == "" {
 		return s
 	}
-	entries, _ := r.snapshot()
-	if len(entries) == 0 {
+	_, _, repl := r.snapshot()
+	if repl == nil {
 		return s
 	}
-	out := s
-	for _, e := range entries {
-		if strings.Contains(out, e.value) {
-			out = strings.ReplaceAll(out, e.value, "[REDACTED:"+e.name+"]")
-		}
-	}
-	return out
+	return repl.Replace(s)
 }
 
-// RedactBytes replaces all registered secret values in b.
+// RedactBytes replaces all registered secret values in b in a single leftmost-longest non-recursive pass.
 func (r *Redactor) RedactBytes(b []byte) []byte {
 	if r == nil || len(b) == 0 {
 		return b
 	}
-	entries, _ := r.snapshot()
+	entries, _, _ := r.snapshot()
 	if len(entries) == 0 {
 		return b
 	}
-	out := b
+	return redactBytesSinglePass(b, entries)
+}
+
+func redactBytesSinglePass(b []byte, entries []secretEntry) []byte {
+	// Fast path: check if any entry appears at all.
+	anyHit := false
 	for _, e := range entries {
-		val := []byte(e.value)
-		if bytes.Contains(out, val) {
-			out = bytes.ReplaceAll(out, val, []byte("[REDACTED:"+e.name+"]"))
+		if bytes.Contains(b, e.valB) {
+			anyHit = true
+			break
+		}
+	}
+	if !anyHit {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	i := 0
+	for i < len(b) {
+		matched := false
+		for _, e := range entries {
+			if len(b)-i >= len(e.valB) && bytes.Equal(b[i:i+len(e.valB)], e.valB) {
+				out = append(out, e.replB...)
+				i += len(e.valB)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			out = append(out, b[i])
+			i++
 		}
 	}
 	return out
@@ -150,30 +343,62 @@ func (r *Redactor) RedactHeaders(h http.Header) http.Header {
 	}
 	out := make(http.Header, len(h))
 	for k, vals := range h {
-		lk := strings.ToLower(k)
-		if sensitiveHeaders[lk] {
+		if IsSensitiveHeader(k) {
 			out[k] = []string{"[REDACTED]"}
 			continue
 		}
+		lk := strings.ToLower(k)
 		cp := make([]string, len(vals))
 		for i, v := range vals {
-			cp[i] = r.RedactString(v)
+			switch lk {
+			case "location", "referer", "content-location":
+				cp[i] = r.RedactURL(v)
+			case "link":
+				cp[i] = r.redactLinkHeader(v)
+			default:
+				cp[i] = r.RedactString(v)
+			}
 		}
 		out[k] = cp
 	}
 	return out
 }
 
-// RedactURL masks userinfo, sensitive query parameters, and registered secret values in a URL.
+func (r *Redactor) redactLinkHeader(val string) string {
+	var b strings.Builder
+	rest := val
+	for {
+		start := strings.IndexByte(rest, '<')
+		if start < 0 {
+			b.WriteString(r.RedactString(rest))
+			break
+		}
+		end := strings.IndexByte(rest[start+1:], '>')
+		if end < 0 {
+			b.WriteString(r.RedactString(rest))
+			break
+		}
+		b.WriteString(r.RedactString(rest[:start+1]))
+		rawURL := rest[start+1 : start+1+end]
+		b.WriteString(r.RedactURL(rawURL))
+		b.WriteByte('>')
+		rest = rest[start+1+end+1:]
+	}
+	return b.String()
+}
+
+// RedactURL masks userinfo, sensitive query/fragment parameters, and registered secret values in a URL.
 func (r *Redactor) RedactURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return r.RedactString(rawURL)
+		return scrubUnparsedURL(r.RedactString(rawURL))
 	}
 	if u.User != nil {
-		if _, hasPass := u.User.Password(); hasPass {
+		if pass, hasPass := u.User.Password(); hasPass && pass != "" {
 			u.User = url.UserPassword(u.User.Username(), "REDACTED")
 		} else {
+			// Empty password (e.g. https://sk_live_xxx:@api.stripe.com) or bare token userinfo:
+			// mask username itself so API key isn't leaked!
 			u.User = url.User("REDACTED")
 		}
 	}
@@ -181,7 +406,7 @@ func (r *Redactor) RedactURL(rawURL string) string {
 		q := u.Query()
 		changed := false
 		for k, vals := range q {
-			if sensitiveQueryParams[strings.ToLower(k)] {
+			if isSensitiveQueryParam(k) {
 				q.Set(k, "REDACTED")
 				changed = true
 				continue
@@ -198,52 +423,125 @@ func (r *Redactor) RedactURL(rawURL string) string {
 			u.RawQuery = q.Encode()
 		}
 	}
+	if u.Fragment != "" && strings.Contains(u.Fragment, "=") {
+		if fq, err := url.ParseQuery(u.Fragment); err == nil {
+			changed := false
+			for k, vals := range fq {
+				if isSensitiveQueryParam(k) {
+					fq.Set(k, "REDACTED")
+					changed = true
+					continue
+				}
+				for i, v := range vals {
+					rv := r.RedactString(v)
+					if rv != v {
+						vals[i] = rv
+						changed = true
+					}
+				}
+			}
+			if changed {
+				u.Fragment = fq.Encode()
+			}
+		}
+	}
 	return r.RedactString(u.String())
 }
 
+func scrubUnparsedURL(s string) string {
+	// Best-effort mask of scheme://user:pass@host when url.Parse fails.
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		rest := s[idx+3:]
+		slash := strings.IndexAny(rest, "/?#")
+		authority := rest
+		if slash >= 0 {
+			authority = rest[:slash]
+		}
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			s = s[:idx+3] + "REDACTED@" + rest[at+1:]
+		}
+	}
+	return s
+}
+
+func isSensitiveQueryParam(name string) bool {
+	lk := strings.ToLower(strings.TrimSpace(name))
+	if sensitiveQueryParams[lk] {
+		return true
+	}
+	for _, sub := range []string{"token", "secret", "password", "passwd", "api_key", "apikey", "api-key", "signature", "credential"} {
+		if strings.Contains(lk, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // RedactingWriter wraps an io.Writer and scrubs secrets on the fly with O(maxSecretLen) memory,
-// safely handling secrets split across Write chunk boundaries.
+// safely handling secrets split across Write chunk boundaries and prefix-overlapping secrets.
 type RedactingWriter struct {
 	dst      io.Writer
 	redactor *Redactor
 	tail     []byte
-	overlap  int
 }
 
 // NewRedactingWriter creates a streaming redacting writer. Call Close() to flush the final tail.
 func (r *Redactor) NewRedactingWriter(dst io.Writer) *RedactingWriter {
-	overlap := 0
-	if r != nil {
-		_, maxLen := r.snapshot()
-		if maxLen > 1 {
-			overlap = maxLen - 1
-		}
-	}
 	return &RedactingWriter{
 		dst:      dst,
 		redactor: r,
-		overlap:  overlap,
 	}
 }
 
 func (rw *RedactingWriter) Write(p []byte) (int, error) {
-	if rw.redactor == nil || rw.overlap == 0 {
+	if rw.redactor == nil {
 		return rw.dst.Write(p)
 	}
+	entries, maxLen, _ := rw.redactor.snapshot()
+	if len(entries) == 0 || maxLen == 0 {
+		if len(rw.tail) > 0 {
+			if _, err := rw.dst.Write(rw.tail); err != nil {
+				return 0, err
+			}
+			rw.tail = nil
+		}
+		return rw.dst.Write(p)
+	}
+
 	buf := make([]byte, 0, len(rw.tail)+len(p))
 	buf = append(buf, rw.tail...)
 	buf = append(buf, p...)
 
-	redacted := rw.redactor.RedactBytes(buf)
-	if len(redacted) <= rw.overlap {
-		rw.tail = append(rw.tail[:0], redacted...)
+	// Only process indices where full maxLen lookahead is available, so prefix-overlapping
+	// secrets spanning chunk boundaries can never leak suffixes or get partially mangled.
+	if len(buf) < maxLen {
+		rw.tail = append(rw.tail[:0], buf...)
 		return len(p), nil
 	}
-	flushLen := len(redacted) - rw.overlap
-	if _, err := rw.dst.Write(redacted[:flushLen]); err != nil {
-		return 0, err
+
+	var out []byte
+	i := 0
+	for len(buf)-i >= maxLen {
+		matched := false
+		for _, e := range entries {
+			if bytes.Equal(buf[i:i+len(e.valB)], e.valB) {
+				out = append(out, e.replB...)
+				i += len(e.valB)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			out = append(out, buf[i])
+			i++
+		}
 	}
-	rw.tail = append(rw.tail[:0], redacted[flushLen:]...)
+	if len(out) > 0 {
+		if _, err := rw.dst.Write(out); err != nil {
+			return 0, err
+		}
+	}
+	rw.tail = append(rw.tail[:0], buf[i:]...)
 	return len(p), nil
 }
 
@@ -252,15 +550,26 @@ func (rw *RedactingWriter) Close() error {
 	if len(rw.tail) == 0 {
 		return nil
 	}
-	final := rw.redactor.RedactBytes(rw.tail)
+	final := rw.tail
 	rw.tail = nil
+	if rw.redactor != nil {
+		final = rw.redactor.RedactBytes(final)
+	}
 	_, err := rw.dst.Write(final)
 	return err
 }
 
 // IsSensitiveKey returns true if a variable name looks like it holds a secret.
 func IsSensitiveKey(name string) bool {
-	upper := strings.ToUpper(name)
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" || nonSecretExactKeys[upper] {
+		return false
+	}
+	for _, suf := range nonSecretKeySuffixes {
+		if strings.HasSuffix(upper, suf) {
+			return false
+		}
+	}
 	for _, sub := range sensitiveKeySubstrings {
 		if strings.Contains(upper, sub) {
 			return true
@@ -271,7 +580,19 @@ func IsSensitiveKey(name string) bool {
 
 // IsSensitiveHeader returns true if an HTTP header name is considered secret.
 func IsSensitiveHeader(name string) bool {
-	return sensitiveHeaders[strings.ToLower(name)]
+	lk := strings.ToLower(strings.TrimSpace(name))
+	if lk == "" || lk == "www-authenticate" {
+		return false
+	}
+	if sensitiveHeaders[lk] {
+		return true
+	}
+	for _, sub := range sensitiveHeaderSubstrings {
+		if strings.Contains(lk, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadEnv loads .env files from baseDir (if present) and overlays os.Environ().
@@ -295,12 +616,30 @@ func LoadEnv(baseDir, envName string, redactor *Redactor) map[string]string {
 	}
 	if redactor != nil {
 		for k, v := range vars {
-			if IsSensitiveKey(k) {
+			if IsSensitiveKey(k) && !looksBenignEnvValue(v) {
 				redactor.Register(k, v)
 			}
 		}
 	}
 	return vars
+}
+
+func looksBenignEnvValue(v string) bool {
+	if len(v) < 6 {
+		return true
+	}
+	lv := strings.ToLower(strings.TrimSpace(v))
+	switch lv {
+	case "true", "false", "enabled", "disabled", "bearer", "basic", "localhost", "127.0.0.1", "default", "development", "production", "staging":
+		return true
+	}
+	if strings.HasPrefix(lv, "http://") || strings.HasPrefix(lv, "https://") {
+		// Only consider URLs benign if they don't embed credentials.
+		if !strings.Contains(lv, "@") && !strings.Contains(lv, "?") {
+			return true
+		}
+	}
+	return false
 }
 
 func parseDotEnv(path string, dst map[string]string) {
@@ -311,46 +650,108 @@ func parseDotEnv(path string, dst map[string]string) {
 	defer f.Close()
 
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 16*1024), 1024*1024)
+	firstLine := true
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := sc.Text()
+		if firstLine {
+			firstLine = false
+			line = strings.TrimPrefix(line, "\uFEFF") // strip UTF-8 BOM
+		}
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		line = strings.TrimPrefix(line, "export ")
+		// Handle `export KEY=val` with any amount of spaces/tabs.
+		if strings.HasPrefix(line, "export") && len(line) > 6 && (line[6] == ' ' || line[6] == '\t') {
+			line = strings.TrimSpace(line[6:])
+		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-			v = v[1 : len(v)-1]
-		}
+		v = parseDotEnvValue(strings.TrimSpace(v))
 		if k != "" {
 			dst[k] = v
 		}
 	}
 }
 
-// NewNonce generates a short 4-hex-char random nonce for untrusted data delimiters.
+func parseDotEnvValue(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(raw); i++ {
+			c := raw[i]
+			if escaped {
+				switch c {
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				case '"', '\\':
+					b.WriteByte(c)
+				default:
+					b.WriteByte('\\')
+					b.WriteByte(c)
+				}
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				return b.String()
+			}
+			b.WriteByte(c)
+		}
+		return b.String()
+	}
+	if raw[0] == '\'' {
+		if end := strings.IndexByte(raw[1:], '\''); end >= 0 {
+			return raw[1 : 1+end]
+		}
+		return raw[1:]
+	}
+	// Unquoted value: strip inline ` # comment`.
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '#' && (i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t') {
+			raw = raw[:i]
+			break
+		}
+	}
+	return strings.TrimSpace(raw)
+}
+
+// NewNonce generates a 16-hex-char (64-bit) random nonce for untrusted data delimiters.
 func NewNonce() string {
-	var b [2]byte
+	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "data"
+		// Fallback to hashed time+pid rather than a static literal.
+		h := sha256.Sum256([]byte(strconv.FormatInt(time.Now().UnixNano(), 10) + ":" + strconv.Itoa(os.Getpid())))
+		return hex.EncodeToString(h[:8])
 	}
 	return hex.EncodeToString(b[:])
 }
 
-// StripANSI removes ANSI escape sequences (CSI/OSC), unsafe terminal control chars,
-// and invisible Unicode format characters (soft hyphen, zero-width spaces, bidi overrides)
+// StripANSI removes 7-bit & 8-bit ANSI/VT escape sequences (CSI/OSC/DCS/SOS/PM/APC),
+// unsafe terminal control chars (C0/C1/DEL), and invisible Unicode format/tag/bidi characters
 // that break terminal column width calculations or hide prompt-injection payloads.
 func StripANSI(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	n := len(s)
-	for i := 0; i < n; i++ {
-		c := s[i]
-		if c == 0x1b { // ESC
+	for i := 0; i < n; {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x1b { // 7-bit ESC
 			if i+1 >= n {
 				break
 			}
@@ -361,55 +762,110 @@ func StripANSI(s string) string {
 				for i < n && (s[i] < 0x40 || s[i] > 0x7E) {
 					i++
 				}
-			case ']': // OSC: ESC ] ... BEL or ST (ESC \)
-				i += 2
-				for i < n {
-					if s[i] == 0x07 {
-						break
-					}
-					if s[i] == 0x1b && i+1 < n && s[i+1] == '\\' {
-						i++
-						break
-					}
+				if i < n {
 					i++
 				}
+			case ']', 'P', 'X', '^', '_': // OSC / DCS / SOS / PM / APC: ... BEL or ST (ESC \ or U+009C)
+				i += 2
+				i = skipStringTerminator(s, i, next == ']')
 			default:
-				i++ // skip 2-byte escape
+				if next >= 0x20 && next <= 0x2F {
+					// Intermediate bytes + final byte (e.g. ESC ( 0)
+					i += 2
+					for i < n && s[i] >= 0x20 && s[i] <= 0x2F {
+						i++
+					}
+					if i < n {
+						i++
+					}
+				} else {
+					i += 2 // 2-byte escape
+				}
 			}
 			continue
 		}
-		// Strip other C0 control characters except \n and \t (also drop \r to avoid terminal overwrites).
-		if c < 0x20 && c != '\n' && c != '\t' {
+		// 8-bit C1 controls (U+0080..U+009F)
+		if r >= 0x0080 && r <= 0x009F {
+			i += size
+			switch r {
+			case 0x009B: // 8-bit CSI
+				for i < n && (s[i] < 0x40 || s[i] > 0x7E) {
+					i++
+				}
+				if i < n {
+					i++
+				}
+			case 0x009D, 0x0090, 0x0098, 0x009E, 0x009F: // 8-bit OSC/DCS/SOS/PM/APC
+				i = skipStringTerminator(s, i, r == 0x009D)
+			}
 			continue
 		}
-		if c == 0x7f {
+		// Strip C0 control characters except \n and \t (also drop \r and DEL).
+		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f {
+			i += size
 			continue
 		}
-		b.WriteByte(c)
+		i += size
+		writeSanitizedRune(&b, r)
 	}
-	return sanitizeInvisibleUnicode(b.String())
+	return b.String()
 }
 
-func sanitizeInvisibleUnicode(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r == 0x00AD, // soft hyphen (breaks Ghostty/Terminal width sync!)
-			(r >= 0x200B && r <= 0x200F), // zero-width space / joiners / LRM / RLM
-			(r >= 0x202A && r <= 0x202E), // bidi overrides (Trojan Source / injection)
-			(r >= 0x2060 && r <= 0x206F), // word joiner / invisible operators
-			r == 0xFEFF:                  // BOM
-			continue
-		case r == 0x00A0: // NBSP -> regular space
-			b.WriteByte(' ')
-		case r == 0x2011: // non-breaking hyphen -> ASCII hyphen
-			b.WriteByte('-')
-		case r == 0x2028 || r == 0x2029: // line/paragraph separator -> newline
-			b.WriteByte('\n')
-		default:
-			b.WriteRune(r)
+func skipStringTerminator(s string, i int, allowBEL bool) int {
+	n := len(s)
+	for i < n {
+		if allowBEL && s[i] == 0x07 {
+			return i + 1
 		}
+		if s[i] == 0x1b && i+1 < n && s[i+1] == '\\' {
+			return i + 2
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == 0x009C { // 8-bit ST
+			return i + sz
+		}
+		i += sz
+	}
+	return n
+}
+
+func writeSanitizedRune(b *strings.Builder, r rune) {
+	switch {
+	case r == 0x00A0: // NBSP -> regular space
+		b.WriteByte(' ')
+	case r == 0x2011: // non-breaking hyphen -> ASCII hyphen
+		b.WriteByte('-')
+	case r == 0x2028 || r == 0x2029: // line/paragraph separator -> newline
+		b.WriteByte('\n')
+	case unicode.Is(unicode.Cf, r), // soft hyphen, ZWSP/ZWJ/ZWNJ, bidi overrides, ALM (U+061C), BOM, Unicode Tags (U+E0000..U+E007F)
+		(r >= 0xFE00 && r <= 0xFE0F),     // variation selectors
+		(r >= 0xE0100 && r <= 0xE01EF),   // variation selectors supplement
+		r == 0x034F, r == 0x115F, r == 0x1160, r == 0x180E, r == 0x3164, r == 0xFFA0:
+		return
+	default:
+		b.WriteRune(r)
+	}
+}
+
+// NeutralizeUntrustedTag breaks any forged `</untrusted-body:` closing tags inside untrusted content.
+func NeutralizeUntrustedTag(s string) string {
+	lower := strings.ToLower(s)
+	const needle = "</untrusted-body:"
+	if !strings.Contains(lower, needle) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	i := 0
+	for {
+		idx := strings.Index(lower[i:], needle)
+		if idx < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		b.WriteString(s[i : i+idx])
+		b.WriteString(`<\/untrusted-body:`)
+		i += idx + len(needle)
 	}
 	return b.String()
 }
@@ -420,6 +876,6 @@ func WrapUntrusted(content, nonce string) string {
 	if nonce == "" {
 		nonce = NewNonce()
 	}
-	clean := StripANSI(content)
+	clean := NeutralizeUntrustedTag(StripANSI(content))
 	return "<untrusted-body:" + nonce + ">\n" + clean + "\n</untrusted-body:" + nonce + ">"
 }

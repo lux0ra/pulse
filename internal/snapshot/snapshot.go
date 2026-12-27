@@ -3,6 +3,7 @@ package snapshot
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,9 @@ func Load(path string) (*Store, error) {
 	if err := json.Unmarshal(raw, &st.data); err != nil {
 		return nil, fmt.Errorf("parse snapshots %s: %w", path, err)
 	}
+	if st.data == nil {
+		st.data = make(map[string]string)
+	}
 	return st, nil
 }
 
@@ -60,29 +64,63 @@ func (s *Store) Check(key, schema string, update bool) (ok bool, msg string, err
 }
 
 func (s *Store) save() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, append(b, '\n'), 0o644)
+	tmp, err := os.CreateTemp(dir, ".pulse-snap-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
-// KeyFromRequest builds a clean deterministic snapshot key like "GET:/v1/users".
+// KeyFromRequest builds a deterministic, host-scoped snapshot key like "GET:api.example.com/v1/users".
 func KeyFromRequest(method, rawURL string) string {
-	u := rawURL
-	if idx := strings.Index(u, "://"); idx >= 0 {
-		u = u[idx+3:]
-		if slash := strings.IndexByte(u, '/'); slash >= 0 {
-			u = u[slash:]
-		} else {
-			u = "/"
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		m = "GET"
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		clean := rawURL
+		if q := strings.IndexAny(clean, "?#"); q >= 0 {
+			clean = clean[:q]
 		}
+		return m + ":" + clean
 	}
-	if q := strings.IndexByte(u, '?'); q >= 0 {
-		u = u[:q]
+	p := u.Path
+	if p == "" {
+		p = "/"
 	}
-	return strings.ToUpper(method) + ":" + u
+	if u.Host != "" {
+		return m + ":" + strings.ToLower(u.Host) + p
+	}
+	return m + ":" + p
 }

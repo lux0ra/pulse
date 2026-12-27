@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -36,7 +37,11 @@ func PulseBinaryPath() string {
 // DetectClients returns Antigravity, Codex, and Claude Code MCP targets with live installation status.
 func DetectClients(homeDir, _ string) []ClientTarget {
 	if homeDir == "" {
-		homeDir, _ = os.UserHomeDir()
+		h, err := os.UserHomeDir()
+		if err != nil || h == "" {
+			return nil
+		}
+		homeDir = h
 	}
 
 	targets := []ClientTarget{
@@ -77,14 +82,14 @@ func inspectClient(t *ClientTarget) {
 	t.FileExists = true
 
 	if t.Format == "toml" {
-		installed, cmd := inspectTOMLSection(string(raw), "["+t.RootKey+".pulse]")
+		installed, cmd := inspectTOMLSection(string(raw), t.RootKey+".pulse")
 		t.Installed = installed
 		t.InstalledCmd = cmd
 		return
 	}
 
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &root); err != nil || root == nil {
 		return
 	}
 	servers, ok := root[t.RootKey].(map[string]any)
@@ -112,9 +117,15 @@ func InstallClient(t ClientTarget, binPath string) error {
 	}
 
 	root := make(map[string]any)
-	if raw, err := os.ReadFile(t.ConfigPath); err == nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &root); err != nil {
-			return fmt.Errorf("existing config %s is not valid JSON: %w", t.ConfigPath, err)
+	if raw, err := os.ReadFile(t.ConfigPath); err == nil {
+		trim := bytes.TrimSpace(raw)
+		if len(trim) > 0 {
+			if err := json.Unmarshal(trim, &root); err != nil {
+				return fmt.Errorf("existing config %s is not valid JSON: %w", t.ConfigPath, err)
+			}
+			if root == nil {
+				root = make(map[string]any)
+			}
 		}
 	}
 
@@ -141,13 +152,20 @@ func UninstallClient(t ClientTarget) error {
 		return err
 	}
 	if t.Format == "toml" {
-		updated := removeTOMLSection(string(raw), "["+t.RootKey+".pulse]")
+		updated := removeTOMLSection(string(raw), t.RootKey+".pulse")
 		return writeFileAtomic(t.ConfigPath, []byte(updated))
 	}
 
+	trim := bytes.TrimSpace(raw)
+	if len(trim) == 0 {
+		return nil
+	}
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
+	if err := json.Unmarshal(trim, &root); err != nil {
 		return fmt.Errorf("existing config %s is not valid JSON: %w", t.ConfigPath, err)
+	}
+	if root == nil {
+		return nil
 	}
 	servers, ok := root[t.RootKey].(map[string]any)
 	if !ok {
@@ -188,41 +206,113 @@ func SnippetForClient(t ClientTarget, binPath string) string {
 
 // --- Comment-preserving TOML helpers for Codex (~/.codex/config.toml) ---
 
-func inspectTOMLSection(content, header string) (bool, string) {
+// stripTOMLComment removes trailing `# ...` comments outside quotes.
+func stripTOMLComment(line string) string {
+	inSingle := false
+	inDouble := false
+	esc := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+// parseTOMLTableName extracts a normalized dotted table name from `[a.b]` or `[[a.b]]`,
+// handling spaces, quotes (`[mcp_servers."pulse"]`), and trailing comments.
+func parseTOMLTableName(line string) (string, bool) {
+	clean := stripTOMLComment(line)
+	if !strings.HasPrefix(clean, "[") || !strings.HasSuffix(clean, "]") {
+		return "", false
+	}
+	inner := strings.TrimPrefix(clean, "[")
+	inner = strings.TrimSuffix(inner, "]")
+	if strings.HasPrefix(inner, "[") && strings.HasSuffix(inner, "]") {
+		inner = inner[1 : len(inner)-1]
+	}
+	parts := strings.Split(inner, ".")
+	norm := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'')) {
+			p = p[1 : len(p)-1]
+		}
+		if p != "" {
+			norm = append(norm, p)
+		}
+	}
+	if len(norm) == 0 {
+		return "", false
+	}
+	return strings.Join(norm, "."), true
+}
+
+func inspectTOMLSection(content, wantTable string) (bool, string) {
 	lines := strings.Split(content, "\n")
 	inSection := false
 	for _, line := range lines {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
-			if trim == header {
+		if tbl, ok := parseTOMLTableName(line); ok {
+			if tbl == wantTable {
 				inSection = true
 				continue
 			}
 			if inSection {
 				break
 			}
+			continue
 		}
-		if inSection && strings.HasPrefix(trim, "command") {
-			if _, val, ok := strings.Cut(trim, "="); ok {
-				val = strings.TrimSpace(val)
-				if unq, err := strconv.Unquote(val); err == nil {
-					return true, unq
-				}
-				return true, strings.Trim(val, `"'`)
+		if !inSection {
+			continue
+		}
+		clean := stripTOMLComment(line)
+		k, val, ok := strings.Cut(clean, "=")
+		if !ok {
+			continue
+		}
+		if strings.Trim(strings.TrimSpace(k), `"'`) == "command" {
+			val = strings.TrimSpace(val)
+			if unq, err := strconv.Unquote(val); err == nil {
+				return true, unq
 			}
+			return true, strings.Trim(val, `"'`)
 		}
 	}
 	return inSection, ""
 }
 
-func removeTOMLSection(content, header string) string {
+func removeTOMLSection(content, wantTable string) string {
 	lines := strings.Split(content, "\n")
 	out := make([]string, 0, len(lines))
 	skip := false
+	prefix := wantTable + "."
 	for _, line := range lines {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
-			if trim == header || strings.HasPrefix(trim, strings.TrimSuffix(header, "]")+".") {
+		if tbl, ok := parseTOMLTableName(line); ok {
+			if tbl == wantTable || strings.HasPrefix(tbl, prefix) {
 				skip = true
 				continue
 			}
@@ -233,7 +323,6 @@ func removeTOMLSection(content, header string) string {
 		}
 		out = append(out, line)
 	}
-	// Clean trailing excess blank lines.
 	res := strings.TrimRight(strings.Join(out, "\n"), "\n")
 	if res == "" {
 		return ""
@@ -244,7 +333,7 @@ func removeTOMLSection(content, header string) string {
 func installTOML(t ClientTarget, binPath string) error {
 	var existing string
 	if raw, err := os.ReadFile(t.ConfigPath); err == nil {
-		existing = removeTOMLSection(string(raw), "["+t.RootKey+".pulse]")
+		existing = removeTOMLSection(string(raw), t.RootKey+".pulse")
 	}
 	block := SnippetForClient(t, binPath) + "\n"
 	var out string
@@ -265,12 +354,48 @@ func writeJSONAtomic(path string, v any) error {
 }
 
 func writeFileAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	// Resolve symlinks when target exists so dotfiles symlinks are preserved, not replaced!
+	target := path
+	mode := os.FileMode(0o600)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+		if real, rErr := filepath.EvalSymlinks(path); rErr == nil && real != "" {
+			target = real
+		}
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".pulse.tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".pulse-mcp-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

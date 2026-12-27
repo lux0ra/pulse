@@ -4,46 +4,79 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 )
+
+const maxStreamLineBytes = 4 * 1024 * 1024
+
+// readLineBounded reads one newline-delimited line up to maxBytes, draining any excess
+// instead of aborting the whole stream with bufio.ErrTooLong.
+func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var line []byte
+	truncated := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 && !truncated {
+			rem := maxBytes - len(line)
+			if len(frag) > rem {
+				line = append(line, frag[:rem]...)
+				truncated = true
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(line) == 0 {
+				return nil, false, io.EOF
+			}
+			break
+		}
+		return line, truncated, err
+	}
+	line = bytes.TrimRight(line, "\r\n")
+	return line, truncated, nil
+}
 
 // SummarizeSSE coalesces Server-Sent Events (text/event-stream) in streaming fashion.
 // It detects common LLM streaming deltas (OpenAI/Anthropic/generic) and assembles the text,
 // saving 80-95% tokens vs raw chunk dumps.
 func SummarizeSSE(r io.Reader) string {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 16*1024), 1024*1024)
+	br := bufio.NewReaderSize(r, 32*1024)
 
 	var (
 		events     int
 		assembled  strings.Builder
 		eventTypes = make(map[string]int)
 		curEvent   string
+		curData    []string
 		firstData  string
 		lastData   string
-		errors     []string
+		errMsgs    []string
 	)
 
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
+	dispatch := func() {
+		if len(curData) == 0 {
+			curEvent = ""
+			return
 		}
-		if strings.HasPrefix(line, "event:") {
-			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		data := strings.Join(curData, "\n")
+		curData = curData[:0]
+		evName := curEvent
+		curEvent = ""
 		if data == "[DONE]" {
-			continue
+			return
 		}
 		events++
-		evName := curEvent
 		if evName == "" {
 			evName = "message"
 		}
@@ -54,26 +87,53 @@ func SummarizeSSE(r io.Reader) string {
 		lastData = data
 
 		if delta, errMsg := extractStreamDelta(data); errMsg != "" {
-			if len(errors) < 3 {
-				errors = append(errors, errMsg)
+			if len(errMsgs) < 3 {
+				errMsgs = append(errMsgs, errMsg)
 			}
 		} else if delta != "" && assembled.Len() < 8192 {
 			assembled.WriteString(delta)
 		}
-		curEvent = ""
 	}
+
+	for {
+		rawLine, _, err := readLineBounded(br, maxStreamLineBytes)
+		if err != nil && errors.Is(err, io.EOF) {
+			break
+		}
+		line := string(rawLine)
+		if line == "" {
+			dispatch()
+		} else if strings.HasPrefix(line, ":") {
+			// SSE comment line; ignore.
+		} else if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			d := strings.TrimPrefix(line, "data:")
+			d = strings.TrimPrefix(d, " ")
+			curData = append(curData, d)
+		}
+		if err != nil {
+			break
+		}
+	}
+	dispatch()
 
 	var out strings.Builder
 	fmt.Fprintf(&out, "sse: %d events", events)
 	if len(eventTypes) > 1 || (len(eventTypes) == 1 && eventTypes["message"] == 0) {
-		var parts []string
-		for k, v := range eventTypes {
-			parts = append(parts, fmt.Sprintf("%s=%d", k, v))
+		keys := make([]string, 0, len(eventTypes))
+		for k := range eventTypes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%d", k, eventTypes[k]))
 		}
 		out.WriteString(" (" + strings.Join(parts, ", ") + ")")
 	}
-	if len(errors) > 0 {
-		out.WriteString("\nerrors: " + strings.Join(errors, "; "))
+	if len(errMsgs) > 0 {
+		out.WriteString("\nerrors: " + strings.Join(errMsgs, "; "))
 	}
 	if assembled.Len() > 0 {
 		out.WriteString("\nassembled: " + strings.TrimSpace(assembled.String()))
@@ -88,40 +148,52 @@ func SummarizeSSE(r io.Reader) string {
 
 // SummarizeNDJSON folds newline-delimited JSON streams into a schema + first/last samples.
 func SummarizeNDJSON(r io.Reader) string {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 16*1024), 1024*1024)
+	br := bufio.NewReaderSize(r, 32*1024)
 
 	rootSchema := newSchemaNode()
 	var (
-		lines  int
-		first  string
-		last   string
-		errMsg string
+		lines     int
+		first     string
+		last      string
+		errMsg    string
+		truncated int
 	)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
+	for {
+		rawLine, trunc, err := readLineBounded(br, maxStreamLineBytes)
+		if err != nil && errors.Is(err, io.EOF) {
+			break
 		}
-		lines++
-		dec := json.NewDecoder(bytes.NewReader(line))
-		dec.UseNumber()
-		var hints []string
-		capture := lines == 1
-		val, _, _, err := parseStreamValue(dec, rootSchema, 0, capture, &hints, "")
+		line := bytes.TrimSpace(rawLine)
+		if len(line) > 0 {
+			lines++
+			if trunc {
+				truncated++
+			} else {
+				dec := json.NewDecoder(bytes.NewReader(line))
+				dec.UseNumber()
+				var hints []string
+				capture := first == ""
+				val, _, _, decErr := parseStreamValue(dec, rootSchema, 0, capture, &hints, "")
+				if decErr == nil {
+					if first == "" {
+						first = formatCompactValue(val, 0)
+					}
+					if len(hints) > 0 && errMsg == "" {
+						errMsg = strings.Join(hints, "; ")
+					}
+					last = string(line)
+				}
+			}
+		}
 		if err != nil {
-			continue
+			break
 		}
-		if lines == 1 {
-			first = formatCompactValue(val, 0)
-		}
-		if len(hints) > 0 && errMsg == "" {
-			errMsg = strings.Join(hints, "; ")
-		}
-		last = string(line)
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "ndjson[%d]: %s", lines, rootSchema.format(0))
+	if truncated > 0 {
+		fmt.Fprintf(&out, " (%d oversized lines skipped)", truncated)
+	}
 	if errMsg != "" {
 		out.WriteString("\nerror: " + errMsg)
 	}

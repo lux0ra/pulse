@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +46,13 @@ type Report struct {
 
 // Run executes Options.Requests across Options.Concurrency workers using pooled keep-alive connections.
 func Run(ctx context.Context, opts Options) (*Report, error) {
+	opts.URL = strings.TrimSpace(opts.URL)
+	if opts.URL == "" {
+		return nil, errors.New("load URL is required")
+	}
+	if !strings.Contains(opts.URL, "://") {
+		opts.URL = "https://" + opts.URL
+	}
 	if opts.Requests <= 0 {
 		opts.Requests = 50
 	}
@@ -73,9 +83,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.Insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
 	}
+	defer tr.CloseIdleConnections()
+
 	hc := &http.Client{Transport: tr, Timeout: opts.Timeout}
 
 	latencies := make([]float64, opts.Requests)
+	hasLatency := make([]bool, opts.Requests)
 	codes := make([]int, opts.Requests)
 	var (
 		nextIdx atomic.Int64
@@ -90,6 +103,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		go func() {
 			defer wg.Done()
 			for {
+				if ctx.Err() != nil {
+					return
+				}
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= opts.Requests {
 					return
@@ -104,18 +120,23 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 					continue
 				}
 				for k, vals := range opts.Headers {
+					if strings.EqualFold(k, "Host") {
+						if len(vals) > 0 {
+							req.Host = vals[0]
+						}
+						continue
+					}
 					for _, v := range vals {
 						req.Header.Add(k, v)
 					}
 				}
 				if req.Header.Get("User-Agent") == "" {
-					req.Header.Set("User-Agent", "pulse-load/0.2")
+					req.Header.Set("User-Agent", "pulse-load/1.0")
 				}
 
 				t0 := time.Now()
 				resp, err := hc.Do(req)
 				durMs := float64(time.Since(t0).Microseconds()) / 1000.0
-				latencies[idx] = durMs
 				if err != nil {
 					errCnt.Add(1)
 					continue
@@ -123,6 +144,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 				codes[idx] = resp.StatusCode
+				latencies[idx] = durMs
+				hasLatency[idx] = true
 				if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 					okCnt.Add(1)
 				} else {
@@ -140,18 +163,19 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if codes[i] > 0 {
 			statusMap[codes[i]]++
 		}
-		if latencies[i] > 0 {
+		if hasLatency[i] {
 			validLat = append(validLat, latencies[i])
 		}
 	}
 	sort.Float64s(validLat)
 
+	completed := int(okCnt.Load() + errCnt.Load())
 	rps := 0.0
 	if secs := totalDur.Seconds(); secs > 0 {
-		rps = float64(opts.Requests) / secs
+		rps = float64(completed) / secs
 	}
 	rep := &Report{
-		Total:       opts.Requests,
+		Total:       completed,
 		Succeeded:   int(okCnt.Load()),
 		Errors:      int(errCnt.Load()),
 		StatusCodes: statusMap,
@@ -182,6 +206,13 @@ func percentile(sorted []float64, p float64) float64 {
 	if p >= 100 {
 		return sorted[len(sorted)-1]
 	}
-	idx := int(float64(len(sorted)-1) * p / 100.0)
+	// Nearest-rank ceiling percentile so small sample sizes don't underreport p95/p99.
+	idx := int(math.Ceil(p/100.0*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
 	return sorted[idx]
 }

@@ -57,7 +57,7 @@ func (m model) updateMCP(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			snippet = mcp.SnippetForClient(m.mcpClients[m.mcpIdx], m.mcpBin)
 		}
 		m.notice = "Copied MCP config snippet to clipboard"
-		return m, copyOSC52(snippet)
+		return m, copyOSC52(snippet, m.interactive)
 	case "r":
 		m.refreshMCPClients()
 		m.notice = "Refreshed MCP client status"
@@ -66,18 +66,7 @@ func (m model) updateMCP(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) viewMCPScreen(w, availH int) string {
-	if len(m.mcpClients) == 0 {
-		m.refreshMCPClients()
-	}
-
-	leftW := w / 3
-	if leftW < 28 {
-		leftW = 28
-	}
-	rightW := w - leftW - 5
-	if rightW < 30 {
-		rightW = 30
-	}
+	leftW, rightW := twoPaneWidths(w)
 
 	// Left panel: client list with live connection status.
 	var rows []string

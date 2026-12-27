@@ -115,3 +115,66 @@ func TestSplitHistoryAndStatsResetAndSchemaDedup(t *testing.T) {
 		t.Fatalf("unexpected schema dedup: s1=%v s2=%v s3=%v id1=%s id2=%s", same1, same2, same3, id1, id2)
 	}
 }
+
+func TestAuditStoreConcurrencyPathTraversalAndReRedact(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent BeginWrite + Commit from 20 goroutines must not corrupt index.json.
+	errCh := make(chan error, 20)
+	for i := 0; i < 20; i++ {
+		go func() {
+			ws, err := st.BeginWrite(security.NewRedactor())
+			if err != nil {
+				errCh <- err
+				return
+			}
+			_, _ = ws.Write([]byte(`{"ok":true}`))
+			_, err = ws.Commit(EntryMeta{Method: "GET", URL: "https://example.test/ok", StatusCode: 200})
+			errCh <- err
+		}()
+	}
+	for i := 0; i < 20; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent commit failed: %v", err)
+		}
+	}
+	list, err := st.List(50)
+	if err != nil || len(list) != 20 {
+		t.Fatalf("expected 20 entries after concurrent commits, got %d (err=%v)", len(list), err)
+	}
+
+	// 2. Tampered meta.ID attempting path traversal is rejected.
+	tamperedID := "r_deadbeef1234"
+	if err := os.WriteFile(filepath.Join(dir, tamperedID+".meta.json"), []byte(`{"id":"../../etc/passwd"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.OpenBody(tamperedID); err == nil {
+		t.Fatalf("expected tampered meta.ID traversal to be rejected")
+	}
+
+	// 3. ReRedactBody scrubs newly discovered secret from disk cache.
+	ws, _ := st.BeginWrite(security.NewRedactor())
+	_, _ = ws.Write([]byte(`{"token":"newly_discovered_secret_777"}`))
+	meta, err := ws.Commit(EntryMeta{Method: "POST", URL: "https://example.test/login", StatusCode: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	red := security.NewRedactor()
+	red.Register("TOKEN", "newly_discovered_secret_777")
+	if err := st.ReRedactBody(meta.ID, red); err != nil {
+		t.Fatalf("ReRedactBody: %v", err)
+	}
+	f, _, err := st.OpenBody(meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(f)
+	_ = f.Close()
+	if strings.Contains(string(b), "newly_discovered_secret_777") {
+		t.Fatalf("ReRedactBody left secret on disk: %s", b)
+	}
+}

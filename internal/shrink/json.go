@@ -14,6 +14,7 @@ const (
 	maxSampleArrayItems = 2
 	maxSampleDepth      = 5
 	maxSchemaDepth      = 6
+	maxSchemaUniqueKeys = 64
 	maxStringPreview    = 100
 	maxObjectSampleKeys = 16
 )
@@ -33,6 +34,8 @@ type schemaNode struct {
 	kinds      map[string]bool
 	fields     map[string]*schemaNode
 	fieldOrd   []string
+	extraKeys  int
+	overflow   *schemaNode
 	elem       *schemaNode
 	arrCount   int
 	maxArr     int
@@ -77,6 +80,13 @@ func (n *schemaNode) getField(k string) *schemaNode {
 	}
 	c, ok := n.fields[k]
 	if !ok {
+		if len(n.fieldOrd) >= maxSchemaUniqueKeys {
+			n.extraKeys++
+			if n.overflow == nil {
+				n.overflow = newSchemaNode()
+			}
+			return n.overflow
+		}
 		c = newSchemaNode()
 		n.fields[k] = c
 		n.fieldOrd = append(n.fieldOrd, k)
@@ -103,9 +113,9 @@ func (n *schemaNode) format(depth int) string {
 	if n.kinds["object"] {
 		var fs []string
 		limit := len(n.fieldOrd)
-		truncatedFields := 0
+		truncatedFields := n.extraKeys
 		if limit > 24 {
-			truncatedFields = limit - 24
+			truncatedFields += limit - 24
 			limit = 24
 		}
 		for i := 0; i < limit; i++ {
@@ -160,6 +170,9 @@ func SummarizeJSONStream(r io.Reader) (*JSONSummary, error) {
 	var errHints []string
 	sample, rootKind, rootCount, err := parseStreamValue(dec, rootSchema, 0, true, &errHints, "")
 	if err != nil {
+		if err == io.EOF {
+			return &JSONSummary{RootKind: "empty"}, nil
+		}
 		return nil, err
 	}
 
@@ -220,7 +233,7 @@ func parseStreamToken(dec *json.Decoder, tok json.Token, schema *schemaNode, dep
 				if err != nil {
 					return nil, "object", keyCount, err
 				}
-				if isErrKey && val != nil && len(*errHints) < 4 {
+				if isErrKey && isNonEmptyErrorVal(val) && len(*errHints) < 4 {
 					*errHints = append(*errHints, key+"="+formatCompactValue(val, depth+1))
 				}
 				if obj != nil && len(obj.keys) < maxObjectSampleKeys {
@@ -309,6 +322,23 @@ func parseStreamToken(dec *json.Decoder, tok json.Token, schema *schemaNode, dep
 		return nil, "null", 0, nil
 	}
 	return nil, "any", 0, nil
+}
+
+func isNonEmptyErrorVal(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.TrimSpace(x) != ""
+	case *sampleArr:
+		return x != nil && x.total > 0
+	case *sampleObj:
+		return x != nil && x.total > 0
+	}
+	return true
 }
 
 func isErrorFieldName(k string) bool {
@@ -569,7 +599,9 @@ func parsePath(expr string) ([]pathSeg, error) {
 				return nil, fmt.Errorf("unclosed '[' in %q", expr)
 			}
 			inner := strings.TrimSpace(expr[i+1 : i+closeIdx])
-			if inner == "*" {
+			if len(inner) >= 2 && ((inner[0] == '"' && inner[len(inner)-1] == '"') || (inner[0] == '\'' && inner[len(inner)-1] == '\'')) {
+				segs = append(segs, pathSeg{kind: "key", key: inner[1 : len(inner)-1]})
+			} else if inner == "*" {
 				segs = append(segs, pathSeg{kind: "wildcard"})
 			} else if strings.Contains(inner, ":") {
 				left, right, _ := strings.Cut(inner, ":")
@@ -633,11 +665,17 @@ func applySegments(cur any, segs []pathSeg) (any, error) {
 		case []any:
 			// Implicit map across array elements (convenient after slice/wildcard).
 			out := make([]any, 0, len(m))
+			var firstErr error
 			for _, elem := range m {
 				v, err := applySegments(elem, segs)
 				if err == nil {
 					out = append(out, v)
+				} else if firstErr == nil {
+					firstErr = err
 				}
+			}
+			if len(m) > 0 && len(out) == 0 && firstErr != nil {
+				return nil, firstErr
 			}
 			return out, nil
 		default:
@@ -708,11 +746,17 @@ func applySegments(cur any, segs []pathSeg) (any, error) {
 			return arr, nil
 		}
 		out := make([]any, 0, len(arr))
+		var firstErr error
 		for _, elem := range arr {
 			v, err := applySegments(elem, rest)
 			if err == nil {
 				out = append(out, v)
+			} else if firstErr == nil {
+				firstErr = err
 			}
+		}
+		if len(arr) > 0 && len(out) == 0 && firstErr != nil {
+			return nil, firstErr
 		}
 		return out, nil
 

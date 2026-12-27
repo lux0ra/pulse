@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/lux0ra/pulse/internal/security"
@@ -24,13 +23,13 @@ type PaginateResult struct {
 	Refs        []string        `json:"refs"`
 	ItemCount   int             `json:"item_count"`
 	MergedItems []any           `json:"merged_items,omitempty"`
+	StopReason  string          `json:"stop_reason,omitempty"`
 	LastSummary *shrink.Analysis
 }
 
-var linkNextRe = regexp.MustCompile(`<([^>]+)>\s*;\s*rel="?next"?`)
-
 // DoPaginated follows pagination links (RFC 5988 Link rel="next" or JSON next/next_cursor)
 // up to maxPages, merging array items or returning the last page's summary in a single CLI turn.
+// Enforces same-origin security so server-supplied pagination links cannot exfiltrate credentials.
 func (c *Client) DoPaginated(
 	ctx context.Context,
 	req Request,
@@ -45,8 +44,39 @@ func (c *Client) DoPaginated(
 		maxPages = 50
 	}
 
+	// Normalize initial URL (scheme + req.Query) once so page 2+ preserves -q params and resolves relative URLs cleanly.
+	curURL := strings.TrimSpace(req.URL)
+	if curURL != "" && !strings.Contains(curURL, "://") {
+		if req.UnixSocket != "" {
+			curURL = "http://localhost/" + strings.TrimLeft(curURL, "/")
+		} else {
+			curURL = "https://" + curURL
+		}
+	}
+	origParsed, err := url.Parse(curURL)
+	if err != nil {
+		return nil, &RequestError{Code: ErrInvalidURL, Err: err}
+	}
+	if len(req.Query) > 0 {
+		q := origParsed.Query()
+		for k, vals := range req.Query {
+			for _, v := range vals {
+				q.Add(k, v)
+			}
+		}
+		origParsed.RawQuery = q.Encode()
+		curURL = origParsed.String()
+	}
+
+	// Buffer POST/PUT body once so page 2+ can replay it if needed.
+	if req.Body != nil && len(req.BodyBytes) == 0 {
+		if buf, rErr := io.ReadAll(io.LimitReader(req.Body, maxRetryBodyBytes)); rErr == nil {
+			req.BodyBytes = buf
+			req.Body = nil
+		}
+	}
+
 	out := &PaginateResult{}
-	curURL := req.URL
 	seen := make(map[string]bool)
 
 	for page := 1; page <= maxPages; page++ {
@@ -57,9 +87,7 @@ func (c *Client) DoPaginated(
 
 		pageReq := req
 		pageReq.URL = curURL
-		if page > 1 {
-			pageReq.Query = nil // next URL already includes query params
-		}
+		pageReq.Query = nil // already merged into curURL
 
 		var bodyBuf bytes.Buffer
 		var analysis *shrink.Analysis
@@ -73,6 +101,7 @@ func (c *Client) DoPaginated(
 			if page == 1 {
 				return nil, err
 			}
+			out.StopReason = fmt.Sprintf("page %d error: %s", page, redactor.RedactString(err.Error()))
 			break
 		}
 
@@ -85,12 +114,16 @@ func (c *Client) DoPaginated(
 			out.Refs = append(out.Refs, res.Meta.ID)
 		}
 
-		// Extract items and next page URL/cursor from JSON or Link header.
-		nextURL := extractLinkNext(res.Meta.Headers.Get("Link"), curURL)
-		items, jsonNext := extractJSONPage(bodyBuf.Bytes(), curURL)
+		baseForNext := curURL
+		if res.FinalURL != "" {
+			baseForNext = res.FinalURL
+		}
+
+		// Extract items and next page URL/cursor from JSON or all Link headers.
+		nextURL := extractLinkNext(res.Meta.Headers.Values("Link"), baseForNext)
+		items, jsonNext := extractJSONPage(bodyBuf.Bytes(), baseForNext)
 		if len(items) > 0 {
 			out.ItemCount += len(items)
-			// Keep up to 500 items in memory for --pick or summary; beyond that only count.
 			if len(out.MergedItems) < 500 {
 				rem := 500 - len(out.MergedItems)
 				if len(items) > rem {
@@ -106,20 +139,80 @@ func (c *Client) DoPaginated(
 		if nextURL == "" {
 			break
 		}
+
+		// Security: never carry credentials to a different origin or HTTPS->HTTP downgrade!
+		nextParsed, pErr := url.Parse(nextURL)
+		if pErr != nil || !sameOrigin(origParsed, nextParsed) {
+			out.StopReason = "stopped: cross-origin pagination link blocked"
+			break
+		}
 		curURL = nextURL
 	}
 	return out, nil
 }
 
-func extractLinkNext(linkHeader, baseURL string) string {
-	if linkHeader == "" {
-		return ""
+// extractLinkNext parses RFC 5988 Link header values looking for exact rel="next" (case-insensitive).
+func extractLinkNext(linkHeaders []string, baseURL string) string {
+	for _, hdr := range linkHeaders {
+		for _, part := range splitLinkHeader(hdr) {
+			part = strings.TrimSpace(part)
+			if !strings.HasPrefix(part, "<") {
+				continue
+			}
+			closeIdx := strings.IndexByte(part, '>')
+			if closeIdx < 2 {
+				continue
+			}
+			href := strings.TrimSpace(part[1:closeIdx])
+			params := part[closeIdx+1:]
+			for _, p := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(p, "=")
+				if !ok {
+					continue
+				}
+				if !strings.EqualFold(strings.TrimSpace(k), "rel") {
+					continue
+				}
+				v = strings.Trim(strings.TrimSpace(v), `"`)
+				for _, relTok := range strings.Fields(strings.ToLower(v)) {
+					if relTok == "next" {
+						return resolveRelative(baseURL, href)
+					}
+				}
+			}
+		}
 	}
-	m := linkNextRe.FindStringSubmatch(linkHeader)
-	if len(m) < 2 {
-		return ""
+	return ""
+}
+
+func splitLinkHeader(hdr string) []string {
+	var parts []string
+	inAngle := false
+	inQuote := false
+	start := 0
+	for i := 0; i < len(hdr); i++ {
+		switch hdr[i] {
+		case '<':
+			if !inQuote {
+				inAngle = true
+			}
+		case '>':
+			if !inQuote {
+				inAngle = false
+			}
+		case '"':
+			if !inAngle {
+				inQuote = !inQuote
+			}
+		case ',':
+			if !inAngle && !inQuote {
+				parts = append(parts, hdr[start:i])
+				start = i + 1
+			}
+		}
 	}
-	return resolveRelative(baseURL, m[1])
+	parts = append(parts, hdr[start:])
+	return parts
 }
 
 func extractJSONPage(raw []byte, curURL string) (items []any, nextURL string) {
@@ -133,28 +226,30 @@ func extractJSONPage(raw []byte, curURL string) (items []any, nextURL string) {
 	case []any:
 		return v, ""
 	case map[string]any:
-		// Find primary array field.
 		for _, k := range []string{"items", "data", "results", "records", "entries", "nodes", "users", "list"} {
 			if arr, ok := v[k].([]any); ok {
 				items = arr
 				break
 			}
 		}
-		// Direct next URL fields.
+		if hasExplicitNoMore(v) {
+			return items, ""
+		}
 		for _, k := range []string{"next", "next_url", "nextPage", "next_page_url"} {
 			if s, ok := v[k].(string); ok && s != "" {
 				return items, resolveRelative(curURL, s)
 			}
 		}
-		// Cursor fields: append/replace ?cursor= on current URL.
 		for _, k := range []string{"next_cursor", "nextCursor", "cursor", "end_cursor"} {
 			if s, ok := v[k].(string); ok && s != "" {
 				return items, setQueryParam(curURL, "cursor", s)
 			}
 		}
-		// Nested pagination object.
 		for _, pk := range []string{"pagination", "paging", "meta", "page_info", "pageInfo"} {
 			if pm, ok := v[pk].(map[string]any); ok {
+				if hasExplicitNoMore(pm) {
+					return items, ""
+				}
 				for _, k := range []string{"next", "next_url"} {
 					if s, ok := pm[k].(string); ok && s != "" {
 						return items, resolveRelative(curURL, s)
@@ -169,6 +264,15 @@ func extractJSONPage(raw []byte, curURL string) (items []any, nextURL string) {
 		}
 	}
 	return items, ""
+}
+
+func hasExplicitNoMore(m map[string]any) bool {
+	for _, k := range []string{"has_more", "hasMore", "has_next_page", "hasNextPage"} {
+		if b, ok := m[k].(bool); ok && !b {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveRelative(base, ref string) string {
@@ -211,41 +315,53 @@ func (c *capLimitWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// FormatPaginated renders a compact agent summary of a multi-page fetch.
+// FormatPaginated renders a compact, ANSI-sanitized, prompt-injection-isolated summary of a multi-page fetch.
 func FormatPaginated(r *PaginateResult, pickExpr string, maxTokens int) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "paginated: %d pages · %d items · %dms · refs:[%s]",
+	header := fmt.Sprintf("paginated: %d pages · %d items · %dms · refs:[%s]",
 		r.Pages, r.ItemCount, r.TotalMs, strings.Join(r.Refs, ","))
+	if r.StopReason != "" {
+		header += "\nnote: " + security.StripANSI(r.StopReason)
+	}
 
+	var body strings.Builder
 	if pickExpr != "" && len(r.MergedItems) > 0 {
 		val, err := shrink.EvalPath(map[string]any{"items": r.MergedItems}, pickExpr)
 		if err != nil {
 			val, err = shrink.EvalPath(r.MergedItems, pickExpr)
 		}
 		if err == nil {
-			jb, _ := json.Marshal(val)
-			b.WriteString("\npick: " + string(jb))
+			body.WriteString("pick: " + shrink.FormatPickedCompact(val))
 		} else {
-			b.WriteString("\npick_error: " + err.Error())
+			body.WriteString("pick_error: " + err.Error())
 		}
 	} else if len(r.MergedItems) > 0 {
 		jb, _ := json.Marshal(map[string]any{"items": r.MergedItems})
 		if sum, err := shrink.SummarizeJSONStream(bytes.NewReader(jb)); err == nil {
-			b.WriteString("\nschema: " + sum.Schema)
-			b.WriteString("\nsample: " + sum.Sample)
+			body.WriteString("schema: " + sum.Schema)
+			body.WriteString("\nsample: " + sum.Sample)
 		}
 	} else if r.LastSummary != nil {
 		if r.LastSummary.Schema != "" {
-			b.WriteString("\nschema: " + r.LastSummary.Schema)
+			body.WriteString("schema: " + r.LastSummary.Schema)
 		}
 		if r.LastSummary.Sample != "" {
-			b.WriteString("\nsample: " + r.LastSummary.Sample)
+			if body.Len() > 0 {
+				body.WriteByte('\n')
+			}
+			body.WriteString("sample: " + r.LastSummary.Sample)
 		}
 	}
 
-	out := b.String()
-	if maxTokens > 0 {
-		out, _ = shrink.TruncateToTokens(out, maxTokens, "\n...[truncated]")
+	bodyStr := body.String()
+	if bodyStr == "" {
+		return header
 	}
-	return out
+	if maxTokens > 0 {
+		budget := maxTokens - shrink.EstimateTokens(header) - 16
+		if budget < 24 {
+			budget = 24
+		}
+		bodyStr, _ = shrink.TruncateToTokens(bodyStr, budget, "\n...[truncated]")
+	}
+	return header + "\n" + security.WrapUntrusted(bodyStr, security.NewNonce())
 }

@@ -109,3 +109,38 @@ func TestMCPRequestTraceHeadersOutputAndMultipart(t *testing.T) {
 		t.Fatalf("multipart via MCP failed (isErr=%v):\n%s", isErr, txt2)
 	}
 }
+
+func TestAuditMCPNilStoreAndOptionalArgumentsAndJSONRPC(t *testing.T) {
+	// 1. nil store must never panic on pulse_diff or pulse_history.
+	srv := NewServer("1.1.0-test", nil)
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_diff", json.RawMessage(`{}`)); !isErr || !strings.Contains(txt, "cache unavailable") {
+		t.Fatalf("expected cache unavailable error on nil store pulse_diff, got %q (isErr=%v)", txt, isErr)
+	}
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_history", json.RawMessage(`{}`)); !isErr || !strings.Contains(txt, "cache unavailable") {
+		t.Fatalf("expected cache unavailable error on nil store pulse_history, got %q (isErr=%v)", txt, isErr)
+	}
+
+	// 2. Missing "arguments" in tools/call works cleanly; id:null gets a response; missing jsonrpc returns -32600.
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"pulse_history"}}`,
+		`{"id":11,"method":"ping"}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `"id":null`) {
+		t.Fatalf("expected id:null response, got: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "cache unavailable") {
+		t.Fatalf("expected tools/call without arguments to dispatch cleanly, got: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], "-32600") {
+		t.Fatalf("expected -32600 for missing jsonrpc 2.0, got: %s", lines[2])
+	}
+}

@@ -36,6 +36,7 @@ func EstimateTokens(s string) int {
 }
 
 // TruncateToTokens trims s to fit within maxTokens on a clean UTF-8 & line/word boundary.
+// Guaranteed O(log N) termination on arbitrary (including non-UTF-8) byte sequences.
 func TruncateToTokens(s string, maxTokens int, suffix string) (string, bool) {
 	if maxTokens <= 0 || EstimateTokens(s) <= maxTokens {
 		return s, false
@@ -45,36 +46,20 @@ func TruncateToTokens(s string, maxTokens int, suffix string) (string, bool) {
 	if budget <= 1 {
 		return strings.TrimSpace(suffix), true
 	}
-	// Approximate target byte length and refine with binary search over runes.
-	approxBytes := budget * 3
-	if approxBytes > len(s) {
-		approxBytes = len(s)
-	}
-	// Walk back to valid UTF-8 boundary.
-	for approxBytes > 0 && !utf8.RuneStart(s[approxBytes-1]) && approxBytes < len(s) && !utf8.RuneStart(s[approxBytes]) {
-		approxBytes--
-	}
-	cut := safeUTF8Slice(s, approxBytes)
-	// Grow while under budget.
-	for len(cut) < len(s) {
-		nextEnd := len(cut) + 32
-		if nextEnd > len(s) {
-			nextEnd = len(s)
+
+	// Binary search the largest byte prefix whose token estimate fits within budget.
+	lo, hi := 0, len(s)
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		cand := SafeUTF8Slice(s, mid)
+		if EstimateTokens(cand) <= budget {
+			lo = mid
+		} else {
+			hi = mid - 1
 		}
-		cand := safeUTF8Slice(s, nextEnd)
-		if EstimateTokens(cand) > budget {
-			break
-		}
-		cut = cand
 	}
-	// Shrink if still over budget.
-	for len(cut) > 0 && EstimateTokens(cut) > budget {
-		nextEnd := len(cut) - 16
-		if nextEnd < 0 {
-			nextEnd = 0
-		}
-		cut = safeUTF8Slice(s, nextEnd)
-	}
+	cut := SafeUTF8Slice(s, lo)
+
 	// Prefer cutting at a newline or space near the end if it doesn't discard too much.
 	if idx := strings.LastIndexAny(cut, "\n "); idx > len(cut)*3/4 {
 		cut = cut[:idx]
@@ -83,17 +68,32 @@ func TruncateToTokens(s string, maxTokens int, suffix string) (string, bool) {
 	return cut + suffix, true
 }
 
-func safeUTF8Slice(s string, maxBytes int) string {
+// SafeUTF8Slice slices s to at most maxBytes without splitting a valid multi-byte UTF-8 rune.
+// Bounds backward scan to at most 3 bytes so arbitrary non-UTF-8 continuation bytes cannot loop.
+func SafeUTF8Slice(s string, maxBytes int) string {
 	if maxBytes >= len(s) {
 		return s
 	}
 	if maxBytes <= 0 {
 		return ""
 	}
-	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+	// A valid UTF-8 sequence is at most 4 bytes, so at most 3 continuation bytes can precede the cut.
+	orig := maxBytes
+	steps := 0
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) && steps < 3 {
 		maxBytes--
+		steps++
+	}
+	// If we walked back 3 bytes and still aren't at a RuneStart, the bytes are non-UTF-8 binary/Latin-1;
+	// keep the original cut index to guarantee monotonic progress.
+	if maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		return s[:orig]
 	}
 	return s[:maxBytes]
+}
+
+func safeUTF8Slice(s string, maxBytes int) string {
+	return SafeUTF8Slice(s, maxBytes)
 }
 
 // BudgetSection is a prioritized piece of output for FitBudget.
@@ -131,6 +131,7 @@ func FitBudget(sections []BudgetSection, maxTokens int, truncSuffix string) (str
 
 	var out []string
 	truncated := false
+	appendedSuffix := false
 	for _, sec := range sections {
 		if sec.Text == "" {
 			continue
@@ -153,8 +154,12 @@ func FitBudget(sections []BudgetSection, maxTokens int, truncSuffix string) (str
 				out = append(out, trimmed)
 			}
 			truncated = truncated || did
+			appendedSuffix = appendedSuffix || did
 			remaining = 0
 		}
+	}
+	if truncated && !appendedSuffix && truncSuffix != "" {
+		out = append(out, strings.TrimSpace(truncSuffix))
 	}
 	return strings.Join(out, "\n"), truncated
 }

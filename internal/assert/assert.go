@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -66,7 +67,7 @@ func Evaluate(spec Spec, meta store.EntryMeta, body []byte) []Failure {
 	}
 
 	for k, want := range spec.Headers {
-		got := meta.Headers.Get(k)
+		got := strings.Join(meta.Headers.Values(k), ", ")
 		if !strings.Contains(strings.ToLower(got), strings.ToLower(want)) {
 			fails = append(fails, Failure{
 				Check:    "header." + strings.ToLower(k),
@@ -120,14 +121,14 @@ func Evaluate(spec Spec, meta store.EntryMeta, body []byte) []Failure {
 
 func evalJSONCheck(root any, jc JSONCheck) []Failure {
 	val, err := shrink.EvalPath(root, jc.Path)
-	exists := err == nil && val != nil
+	exists := err == nil
 
 	if jc.Exists != nil {
 		if *jc.Exists && !exists {
 			return []Failure{{Check: jc.Path, Expected: "exists", Actual: "missing"}}
 		}
 		if !*jc.Exists && exists {
-			return []Failure{{Check: jc.Path, Expected: "absent", Actual: fmt.Sprint(val)}}
+			return []Failure{{Check: jc.Path, Expected: "absent", Actual: formatActual(val)}}
 		}
 		if !*jc.Exists {
 			return nil
@@ -141,7 +142,11 @@ func evalJSONCheck(root any, jc JSONCheck) []Failure {
 	var fails []Failure
 	if jc.Type != "" {
 		gotType := jsonTypeName(val)
-		if !strings.EqualFold(gotType, jc.Type) {
+		wantType := strings.ToLower(strings.TrimSpace(jc.Type))
+		if wantType == "boolean" {
+			wantType = "bool"
+		}
+		if !strings.EqualFold(gotType, wantType) {
 			fails = append(fails, Failure{
 				Check:    jc.Path + ".type",
 				Expected: jc.Type,
@@ -154,20 +159,28 @@ func evalJSONCheck(root any, jc JSONCheck) []Failure {
 		if !jsonEqual(val, jc.Equals) {
 			fails = append(fails, Failure{
 				Check:    jc.Path,
-				Expected: fmt.Sprint(jc.Equals),
-				Actual:   fmt.Sprint(val),
+				Expected: formatActual(jc.Equals),
+				Actual:   formatActual(val),
 			})
 		}
 	}
 
 	if jc.Contains != "" {
-		s := fmt.Sprint(val)
-		if !strings.Contains(s, jc.Contains) {
+		if val == nil {
 			fails = append(fails, Failure{
 				Check:    jc.Path,
 				Expected: "contains " + strconv.Quote(jc.Contains),
-				Actual:   strconv.Quote(s),
+				Actual:   "null",
 			})
+		} else {
+			s := fmt.Sprint(val)
+			if !strings.Contains(s, jc.Contains) {
+				fails = append(fails, Failure{
+					Check:    jc.Path,
+					Expected: "contains " + strconv.Quote(jc.Contains),
+					Actual:   strconv.Quote(s),
+				})
+			}
 		}
 	}
 
@@ -199,6 +212,13 @@ func evalJSONCheck(root any, jc JSONCheck) []Failure {
 	return fails
 }
 
+func formatActual(v any) string {
+	if v == nil {
+		return "null"
+	}
+	return fmt.Sprint(v)
+}
+
 func matchStatus(want any, got int) bool {
 	switch v := want.(type) {
 	case int:
@@ -207,6 +227,10 @@ func matchStatus(want any, got int) bool {
 		return int64(got) == v
 	case float64:
 		return got == int(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int64(got) == n
+		}
 	case string:
 		s := strings.TrimSpace(strings.ToLower(v))
 		if len(s) == 3 && strings.HasSuffix(s, "xx") && s[0] >= '1' && s[0] <= '5' {
@@ -235,7 +259,7 @@ func jsonTypeName(v any) string {
 		return "bool"
 	case string:
 		return "string"
-	case json.Number, float64, int, int64:
+	case json.Number, float64, int, int64, uint64:
 		return "number"
 	case []any:
 		return "array"
@@ -247,13 +271,47 @@ func jsonTypeName(v any) string {
 }
 
 func jsonEqual(a, b any) bool {
-	// Normalize json.Number vs int/float64.
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	// Exact int64 comparison first to avoid float64 precision loss above 2^53 (Snowflake IDs, etc.).
+	if ia, ok := toInt64(a); ok {
+		if ib, ok := toInt64(b); ok {
+			return ia == ib
+		}
+	}
 	if na, ok := toFloat(a); ok {
 		if nb, ok := toFloat(b); ok {
 			return na == nb
 		}
+		return false
 	}
-	return fmt.Sprint(a) == fmt.Sprint(b)
+	if _, ok := toFloat(b); ok {
+		return false
+	}
+	switch va := a.(type) {
+	case string:
+		vb, ok := b.(string)
+		return ok && va == vb
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
+func toInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case json.Number:
+		i, err := x.Int64()
+		return i, err == nil
+	}
+	return 0, false
 }
 
 func toFloat(v any) (float64, bool) {

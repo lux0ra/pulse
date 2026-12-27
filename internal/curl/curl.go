@@ -20,6 +20,7 @@ type Parsed struct {
 	Headers   map[string]string
 	Body      string
 	BasicAuth string
+	ProxyURL  string
 	Insecure  bool
 	Follow    bool
 }
@@ -27,6 +28,11 @@ type Parsed struct {
 // Parse converts a raw curl command string (from docs or Chrome DevTools "Copy as cURL") into Parsed.
 func Parse(command string) (*Parsed, error) {
 	tokens := shellSplit(command)
+	return ParseTokens(tokens)
+}
+
+// ParseTokens converts already shell-split argv tokens into Parsed without losing quoting.
+func ParseTokens(tokens []string) (*Parsed, error) {
 	if len(tokens) == 0 {
 		return nil, fmt.Errorf("empty curl command")
 	}
@@ -38,7 +44,20 @@ func Parse(command string) (*Parsed, error) {
 	}
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
+		// Support --flag=value syntax.
+		var inlineVal string
+		hasInline := false
+		if strings.HasPrefix(tok, "--") {
+			if fl, val, ok := strings.Cut(tok, "="); ok {
+				tok = fl
+				inlineVal = val
+				hasInline = true
+			}
+		}
 		next := func() string {
+			if hasInline {
+				return inlineVal
+			}
 			if i+1 < len(tokens) {
 				i++
 				return tokens[i]
@@ -65,6 +84,12 @@ func Parse(command string) (*Parsed, error) {
 			}
 		case "-u", "--user":
 			p.BasicAuth = next()
+		case "--oauth2-bearer":
+			p.Headers["Authorization"] = "Bearer " + next()
+		case "-x", "--proxy":
+			p.ProxyURL = next()
+		case "-U", "--proxy-user":
+			_ = next() // consume secret proxy-user arg so it never gets parsed as URL
 		case "-k", "--insecure":
 			p.Insecure = true
 		case "-L", "--location":
@@ -75,11 +100,14 @@ func Parse(command string) (*Parsed, error) {
 			p.Headers["User-Agent"] = next()
 		case "-b", "--cookie":
 			p.Headers["Cookie"] = next()
-		case "-s", "-S", "-sS", "-i", "-v", "--compressed", "--silent", "--show-error":
-			// ignore output flags
+		case "-e", "--referer":
+			p.Headers["Referer"] = next()
+		case "-o", "--output", "-c", "--cookie-jar", "-m", "--max-time", "--connect-timeout", "--cert", "--key", "--cacert", "--unix-socket", "-w", "--write-out":
+			_ = next() // consume known value-taking flags cleanly
+		case "-s", "-S", "-sS", "-i", "-v", "-f", "--fail", "--compressed", "--silent", "--show-error", "--http2", "--http1.1":
+			// ignore boolean output flags
 		default:
 			if strings.HasPrefix(tok, "-") {
-				// Skip unknown flags that likely take a value only if not boolean; best-effort.
 				continue
 			}
 			if p.URL == "" {
@@ -96,9 +124,11 @@ func Parse(command string) (*Parsed, error) {
 	return p, nil
 }
 
-// ToPulseCommand formats a Parsed curl command as a clean `pulse` CLI invocation.
+// ToPulseCommand formats a Parsed curl command as a clean, secret-redacted `pulse` CLI invocation.
 func (p *Parsed) ToPulseCommand() string {
-	parts := []string{"pulse", strings.ToLower(p.Method), shellQuote(p.URL)}
+	red := security.NewRedactor()
+	safeURL := red.RedactURL(p.URL)
+	parts := []string{"pulse", strings.ToLower(p.Method), shellQuote(safeURL)}
 	keys := make([]string, 0, len(p.Headers))
 	for k := range p.Headers {
 		keys = append(keys, k)
@@ -114,6 +144,9 @@ func (p *Parsed) ToPulseCommand() string {
 	if p.BasicAuth != "" {
 		parts = append(parts, "-u", "'${USER}:${PASS}'")
 	}
+	if p.ProxyURL != "" {
+		parts = append(parts, "--proxy", shellQuote(red.RedactURL(p.ProxyURL)))
+	}
 	if p.Body != "" {
 		parts = append(parts, "-d", shellQuote(p.Body))
 	}
@@ -123,11 +156,12 @@ func (p *Parsed) ToPulseCommand() string {
 	return strings.Join(parts, " ")
 }
 
-// ToYAML renders a Parsed curl command as a reusable Pulse YAML collection snippet.
+// ToYAML renders a Parsed curl command as a reusable, secret-redacted Pulse YAML collection snippet.
 func (p *Parsed) ToYAML(name string) (string, error) {
 	if name == "" {
 		name = "imported-request"
 	}
+	red := security.NewRedactor()
 	safeHeaders := make(map[string]string, len(p.Headers))
 	for k, v := range p.Headers {
 		if security.IsSensitiveHeader(k) {
@@ -139,7 +173,7 @@ func (p *Parsed) ToYAML(name string) (string, error) {
 	spec := collection.RequestSpec{
 		Name:    name,
 		Method:  p.Method,
-		URL:     p.URL,
+		URL:     red.RedactURL(p.URL),
 		Headers: safeHeaders,
 	}
 	if p.Body != "" {
@@ -152,10 +186,27 @@ func (p *Parsed) ToYAML(name string) (string, error) {
 	return string(b), nil
 }
 
-// ExportCurl generates a reproducible, secret-redacted curl command from cached metadata.
+// ExportCurl generates a reproducible, secret-redacted, properly quoted curl command from cached metadata.
 func ExportCurl(meta store.EntryMeta) string {
-	parts := []string{"curl", "-X", meta.Method, shellQuote(meta.URL)}
+	method := meta.Method
+	if !isSafeHTTPToken(method) {
+		method = shellQuote(method)
+	}
+	parts := []string{"curl", "-X", method, shellQuote(meta.URL)}
 	return strings.Join(parts, " ")
+}
+
+func isSafeHTTPToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func shellQuote(s string) string {

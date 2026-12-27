@@ -44,6 +44,7 @@ var respModes = []string{"Summary", "Schema", "Headers", "Raw", "Diff"}
 type ambientTickMsg time.Time
 
 type requestDoneMsg struct {
+	seq      int
 	meta     store.EntryMeta
 	analysis *shrink.Analysis
 	raw      string
@@ -52,11 +53,13 @@ type requestDoneMsg struct {
 }
 
 type suiteDoneMsg struct {
+	seq    int
 	report *collection.RunReport
 	err    error
 }
 
 type inspectDoneMsg struct {
+	seq      int
 	meta     store.EntryMeta
 	analysis *shrink.Analysis
 	raw      string
@@ -91,8 +94,11 @@ type model struct {
 	focusZone  int  // 0=url, 1=headers, 2=body, 3=response, 4=filter
 
 	// Activity state
-	loading bool
-	notice  string
+	loading     bool
+	notice      string
+	reqSeq      int
+	cancelReq   context.CancelFunc
+	interactive bool
 
 	// Active response
 	hasResp     bool
@@ -102,6 +108,8 @@ type model struct {
 	curDiff     string
 	curPickOut  string
 	curErr      string
+	curSavedTok int64
+	curSavedPct int64
 	viewport    viewport.Model
 	vpReady     bool
 
@@ -117,9 +125,10 @@ type model struct {
 	historyIdx int
 
 	// Environments (cycled via Ctrl+E or click)
-	envNames  []string
-	envIdx    int
-	activeEnv string
+	envNames   []string
+	envIdx     int
+	activeEnv  string
+	envPreview []envKV
 
 	// Cumulative token savings (shared across CLI & TUI via store)
 	stats store.TokenStats
@@ -139,8 +148,12 @@ type model struct {
 // Run launches Pulse's redesigned interactive TUI with mouse support.
 func Run(version string) error {
 	m := newModel(version)
+	m.interactive = true
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
-	_, err := p.Run()
+	finalModel, err := p.Run()
+	if fm, ok := finalModel.(model); ok && fm.cancelReq != nil {
+		fm.cancelReq()
+	}
 	return err
 }
 
@@ -267,11 +280,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case requestDoneMsg:
+		if msg.seq != 0 && msg.seq != m.reqSeq {
+			return m, nil // ignore stale out-of-order response
+		}
 		m.loading = false
 		if msg.err != nil {
 			m.curErr = msg.err.Error()
 			m.notice = "Request failed"
 			m.hasResp = false
+			m.curSavedTok, m.curSavedPct = 0, 0
 		} else {
 			m.curErr = ""
 			m.curMeta = msg.meta
@@ -280,6 +297,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.curDiff = msg.diffText
 			m.curPickOut = ""
 			m.hasResp = true
+			m.computeCurSavings()
 			m.notice = fmt.Sprintf("%s · %dms", msg.meta.Status, msg.meta.Timings.TotalMs)
 			m.refreshHistory()
 			if m.store != nil {
@@ -294,6 +312,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case suiteDoneMsg:
+		if msg.seq != 0 && msg.seq != m.reqSeq {
+			return m, nil
+		}
 		m.loading = false
 		if msg.err != nil {
 			m.curErr = msg.err.Error()
@@ -307,6 +328,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.curMeta = st.Meta
 					m.curAnalysis = st.Analysis
 					m.hasResp = true
+					m.computeCurSavings()
 				}
 			}
 			if msg.report.Failed == 0 {
@@ -323,6 +345,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case inspectDoneMsg:
+		if msg.seq != 0 && msg.seq != m.reqSeq {
+			return m, nil
+		}
 		m.loading = false
 		if msg.err != nil {
 			m.curErr = msg.err.Error()
@@ -336,6 +361,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.curPickOut = msg.pickOut
 			m.hasResp = true
+			m.computeCurSavings()
+			if m.vpReady {
+				m.viewport.GotoTop()
+			}
 		}
 		m.syncViewport()
 		return m, nil
@@ -355,44 +384,101 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func twoPaneWidths(w int) (int, int) {
+	leftW := w / 3
+	if w >= 72 && leftW < 28 {
+		leftW = 28
+	}
+	if leftW < 14 {
+		leftW = 14
+	}
+	rightW := w - leftW - 5
+	if rightW < 14 {
+		rightW = 14
+		leftW = w - rightW - 5
+		if leftW < 10 {
+			leftW = 10
+		}
+	}
+	return leftW, rightW
+}
+
+func (m *model) computeCurSavings() {
+	m.curSavedTok, m.curSavedPct = 0, 0
+	if !m.hasResp || m.curAnalysis == nil {
+		return
+	}
+	rawTok := estimateRawTokens(m.curMeta)
+	sumTok := int64(shrink.EstimateTokens(agent.FormatResponse(m.curMeta, m.curAnalysis, agent.FormatOptions{MaxTokens: 500})))
+	if rawTok > sumTok && rawTok > 0 {
+		m.curSavedTok = rawTok - sumTok
+		m.curSavedPct = (m.curSavedTok * 100) / rawTok
+	}
+}
+
+func (m *model) refreshEnvPreview() {
+	m.envPreview = collectEnvPreview(m.collections, m.activeEnv)
+}
+
+func (m *model) restoreFocus() {
+	if m.view == viewSend {
+		m.setFocus(m.focusZone)
+	}
+}
+
+func (m *model) nextReqCtx() (context.Context, int) {
+	if m.cancelReq != nil {
+		m.cancelReq()
+	}
+	m.reqSeq++
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancelReq = cancel
+	return ctx, m.reqSeq
+}
+
 func (m *model) resizeLayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
 	inW := m.width - 30
-	if inW < 18 {
-		inW = 18
+	if inW < 10 {
+		inW = 10
+	}
+	hdrW := m.width - 18
+	if hdrW < 8 {
+		hdrW = 8
+	}
+	pickW := m.width - 20
+	if pickW < 8 {
+		pickW = 8
 	}
 	m.urlInput.Width = inW
-	m.hdrInput.Width = m.width - 18
-	m.bodyInput.Width = m.width - 18
-	m.pickInput.Width = m.width - 20
+	m.hdrInput.Width = hdrW
+	m.bodyInput.Width = hdrW
+	m.pickInput.Width = pickW
 
 	vpW := m.width - 8
 	if m.view != viewSend {
-		leftW := m.width / 3
-		if leftW < 28 {
-			leftW = 28
-		}
-		vpW = m.width - leftW - 9
+		_, rightW := twoPaneWidths(m.width)
+		vpW = rightW - 4
 	}
-	if vpW < 20 {
-		vpW = 20
+	if vpW < 12 {
+		vpW = 12
 	}
 
-	overhead := 16 // top bar + divider + request bar(3) + card borders(2) + pad+hdr+wf+gap+tabs+hr(6) + footer + safety
+	overhead := 15 // top bar + divider + request bar(3) + card borders(2) + hdr+wf+gap+tabs+hr(6) + footer
 	if m.view == viewSend && m.showExtras {
 		overhead += 4
 	}
 	if m.view == viewSend && m.showFilter {
-		overhead += 3
+		overhead += 2
 	}
 	if m.view != viewSend {
-		overhead = 11
+		overhead = 10
 	}
 	vpH := m.height - overhead
-	if vpH < 5 {
-		vpH = 5
+	if vpH < 1 {
+		vpH = 1
 	}
 	if !m.vpReady {
 		m.viewport = viewport.New(vpW, vpH)
@@ -404,6 +490,13 @@ func (m *model) resizeLayout() {
 }
 
 func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.width <= 0 || m.height <= 0 {
+		return m, nil
+	}
+	// Block background mouse clicks while a modal overlay is open.
+	if m.showPalette || m.showEnvModal {
+		return m, nil
+	}
 	// Scroll wheel always scrolls the response viewport smoothly.
 	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
 		if m.vpReady {
@@ -417,37 +510,46 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Row 0: Top navigation bar clicks (Send / Tests / History / Env)
+	// Row 0: Top navigation bar clicks (computed from exact rendered widths)
 	if msg.Y == 0 {
-		if msg.X >= m.width-16 {
-			m.showEnvModal = !m.showEnvModal
+		envName := m.activeEnv
+		if envName == "" {
+			envName = "default"
+		}
+		envW := lipgloss.Width(m.theme.envChip.Render("env: " + envName))
+		if msg.X >= m.width-envW {
+			m.showEnvModal = true
 			m.showPalette = false
+			m.blurInputs()
+			m.refreshEnvPreview()
 			return m, nil
 		}
-		// Layout: "PULSE :..+.:+..:" (17 cols) + "   " (3 cols) => nav starts at col 20.
-		// Items: " Send " (6) + " · " (3) + " Tests " (7) + " · " (3) + " History " (9) + " · " (3) + " MCP " (5)
-		relX := msg.X - 20
-		if relX >= 0 && relX < 8 {
-			return m, m.switchView(viewSend)
-		}
-		if relX >= 8 && relX < 18 {
-			return m, m.switchView(viewTests)
-		}
-		if relX >= 18 && relX < 29 {
-			return m, m.switchView(viewHistory)
-		}
-		if relX >= 29 && relX < 38 {
-			return m, m.switchView(viewMCP)
+		x := lipgloss.Width(renderBrandMark(m.tick, m.loading)) + 2
+		sepW := lipgloss.Width(m.theme.muted.Render(" · "))
+		for i, name := range viewTitles {
+			var rendered string
+			if viewMode(i) == m.view {
+				rendered = m.theme.navActive.Render(name)
+			} else {
+				rendered = m.theme.navIdle.Render(name)
+			}
+			itemW := lipgloss.Width(rendered)
+			if msg.X >= x && msg.X < x+itemW {
+				return m, m.switchView(viewMode(i))
+			}
+			x += itemW + sepW
 		}
 	}
 
 	// Send view request bar clicks (rows 2-4): method chip, URL bar, Send button
 	if m.view == viewSend && msg.Y >= 2 && msg.Y <= 4 {
-		if msg.X <= 12 {
+		methodW := lipgloss.Width(m.theme.methodChip(httpMethods[m.methodIdx])) + 3
+		sendW := lipgloss.Width(m.theme.sendBtn.Render("⏎ Send")) + 3
+		if msg.X <= methodW {
 			m.methodIdx = (m.methodIdx + 1) % len(httpMethods)
 			return m, nil
 		}
-		if msg.X >= m.width-13 {
+		if msg.X >= m.width-sendW {
 			return m, m.sendRequestCmd()
 		}
 		m.setFocus(0)
@@ -461,11 +563,21 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			tabY += 4
 		}
 		if msg.Y == tabY {
-			idx := (msg.X - 2) / 11
-			if idx >= 0 && idx < len(respModes) {
-				m.respMode = idx
-				m.syncViewport()
-				return m, nil
+			x := 2 // card border (1) + padding (1)
+			for i, name := range respModes {
+				var rendered string
+				if i == m.respMode {
+					rendered = m.theme.chipActive.Render(name)
+				} else {
+					rendered = m.theme.chip.Render(name)
+				}
+				tw := lipgloss.Width(rendered)
+				if msg.X >= x && msg.X < x+tw {
+					m.respMode = i
+					m.syncViewport()
+					return m, nil
+				}
+				x += tw + 2 // "  " separator
 			}
 		}
 	}
@@ -479,6 +591,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Always-available global shortcuts (work even while typing!)
 	switch key {
 	case "ctrl+c":
+		if m.cancelReq != nil {
+			m.cancelReq()
+		}
 		return m, tea.Quit
 	case "ctrl+k":
 		m.showPalette = !m.showPalette
@@ -490,6 +605,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.paletteIdx = 0
 		} else {
 			m.paletteInput.Blur()
+			m.restoreFocus()
 		}
 		return m, nil
 	case "ctrl+e":
@@ -497,6 +613,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.showPalette = false
 		if m.showEnvModal {
 			m.blurInputs()
+			m.refreshEnvPreview()
+		} else {
+			m.restoreFocus()
 		}
 		return m, nil
 	case "f1", "ctrl+1":
@@ -531,7 +650,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.showFilter {
 				m.setFocus(4)
 			} else {
+				m.curPickOut = ""
 				m.setFocus(3)
+				m.syncViewport()
 			}
 			m.resizeLayout()
 			return m, nil
@@ -558,6 +679,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if !isTyping {
 		switch key {
 		case "q":
+			if m.cancelReq != nil {
+				m.cancelReq()
+			}
 			return m, tea.Quit
 		case "1":
 			return m, m.switchView(viewSend)
@@ -568,28 +692,28 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "4":
 			return m, m.switchView(viewMCP)
 		case "left":
-			if m.hasResp && m.respMode > 0 {
+			if m.view != viewMCP && m.hasResp && m.respMode > 0 {
 				m.respMode--
 				m.syncViewport()
 				return m, nil
 			}
 		case "right":
-			if m.hasResp && m.respMode < len(respModes)-1 {
+			if m.view != viewMCP && m.hasResp && m.respMode < len(respModes)-1 {
 				m.respMode++
 				m.syncViewport()
 				return m, nil
 			}
 		case "y":
-			if m.hasResp {
+			if m.view != viewMCP && m.hasResp {
 				txt := m.currentResponseCopyText()
 				m.notice = "Copied response to clipboard"
-				return m, copyOSC52(txt)
+				return m, copyOSC52(txt, m.interactive)
 			}
 		case "C":
-			if m.hasResp {
+			if m.view != viewMCP && m.hasResp {
 				cmdStr := curl.ExportCurl(m.curMeta)
 				m.notice = "Copied curl command to clipboard"
-				return m, copyOSC52(cmdStr)
+				return m, copyOSC52(cmdStr, m.interactive)
 			}
 		}
 	}
@@ -877,6 +1001,58 @@ func (m *model) blurInputs() {
 
 // --- Async commands ---
 
+// splitHeaderSpecs splits headers separated by ';', '\n', or ',' when the next segment
+// starts with a valid header token followed by ':' (preserving commas inside header values).
+func splitHeaderSpecs(raw string) [][2]string {
+	var out [][2]string
+	for _, block := range strings.FieldsFunc(raw, func(r rune) bool { return r == '\n' || r == ';' }) {
+		block = strings.TrimSpace(block)
+		if block == "" {
+			continue
+		}
+		// Split on ", " only when the following token is a plausible Header-Name:.
+		parts := strings.Split(block, ",")
+		var merged []string
+		for _, p := range parts {
+			trim := strings.TrimSpace(p)
+			if len(merged) == 0 || looksLikeHeaderEntry(trim) {
+				merged = append(merged, trim)
+			} else {
+				merged[len(merged)-1] += ", " + trim
+			}
+		}
+		for _, entry := range merged {
+			if k, v, ok := strings.Cut(entry, ":"); ok {
+				k = strings.TrimSpace(k)
+				v = strings.TrimSpace(v)
+				if k != "" {
+					out = append(out, [2]string{k, v})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func looksLikeHeaderEntry(s string) bool {
+	k, _, ok := strings.Cut(s, ":")
+	if !ok {
+		return false
+	}
+	k = strings.TrimSpace(k)
+	if k == "" || len(k) > 64 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		okCh := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !okCh {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *model) sendRequestCmd() tea.Cmd {
 	rawURL := strings.TrimSpace(m.urlInput.Value())
 	if rawURL == "" {
@@ -892,6 +1068,7 @@ func (m *model) sendRequestCmd() tea.Cmd {
 	}
 	m.loading = true
 	m.notice = "Sending " + method + " " + rawURL
+	ctx, seq := m.nextReqCtx()
 
 	return func() tea.Msg {
 		redactor := security.NewRedactor()
@@ -899,16 +1076,12 @@ func (m *model) sendRequestCmd() tea.Cmd {
 		urlExpanded := collection.Interpolate(rawURL, vars)
 
 		hdrs := make(http.Header)
-		if strings.TrimSpace(hdrRaw) != "" {
-			for _, part := range strings.Split(hdrRaw, ",") {
-				if k, v, ok := strings.Cut(part, ":"); ok {
-					k = strings.TrimSpace(k)
-					v = collection.Interpolate(strings.TrimSpace(v), vars)
-					hdrs.Add(k, v)
-					if security.IsSensitiveHeader(k) {
-						redactor.Register(strings.ToUpper(k), v)
-					}
-				}
+		for _, kv := range splitHeaderSpecs(hdrRaw) {
+			k := kv[0]
+			v := collection.Interpolate(kv[1], vars)
+			hdrs.Add(k, v)
+			if security.IsSensitiveHeader(k) {
+				redactor.RegisterHeaderSecrets(k, v)
 			}
 		}
 
@@ -932,7 +1105,7 @@ func (m *model) sendRequestCmd() tea.Cmd {
 			analysis *shrink.Analysis
 			rawBuf   bytes.Buffer
 		)
-		res, err := m.client.Do(context.Background(), httpclient.Request{
+		res, err := m.client.Do(ctx, httpclient.Request{
 			Method:          method,
 			URL:             urlExpanded,
 			Headers:         hdrs,
@@ -948,14 +1121,7 @@ func (m *model) sendRequestCmd() tea.Cmd {
 			return aErr
 		})
 		if err != nil {
-			if m.store != nil && analysis != nil {
-			summary := agent.FormatResponse(res.Meta, analysis, agent.FormatOptions{MaxTokens: 500})
-			rawTok := estimateRawTokens(res.Meta)
-			outTok := int64(shrink.EstimateTokens(summary))
-			m.store.RecordSavings(rawTok, outTok)
-		}
-
-		return requestDoneMsg{err: err}
+			return requestDoneMsg{seq: seq, err: err}
 		}
 
 		var diffText string
@@ -971,6 +1137,7 @@ func (m *model) sendRequestCmd() tea.Cmd {
 		}
 
 		return requestDoneMsg{
+			seq:      seq,
 			meta:     res.Meta,
 			analysis: analysis,
 			raw:      prettyPreview(security.StripANSI(redactor.RedactString(rawBuf.String()))),
@@ -984,8 +1151,9 @@ func (m *model) runSuiteCmd(col *collection.Collection, only string) tea.Cmd {
 	if envName == "default" {
 		envName = ""
 	}
+	ctx, seq := m.nextReqCtx()
 	return func() tea.Msg {
-		rep, err := collection.Run(context.Background(), col, m.client, m.store, collection.RunOptions{
+		rep, err := collection.Run(ctx, col, m.client, m.store, collection.RunOptions{
 			Env:  envName,
 			Only: only,
 		})
@@ -997,18 +1165,19 @@ func (m *model) runSuiteCmd(col *collection.Collection, only string) tea.Cmd {
 			}
 			m.store.RecordSavings(rawSum, int64(shrink.EstimateTokens(repOut)))
 		}
-		return suiteDoneMsg{report: rep, err: err}
+		return suiteDoneMsg{seq: seq, report: rep, err: err}
 	}
 }
 
 func (m *model) inspectRefCmd(ref, pickExpr string) tea.Cmd {
+	_, seq := m.nextReqCtx()
 	return func() tea.Msg {
 		if m.store == nil {
-			return inspectDoneMsg{err: fmt.Errorf("cache unavailable")}
+			return inspectDoneMsg{seq: seq, err: fmt.Errorf("cache unavailable")}
 		}
 		f, meta, err := m.store.OpenBody(ref)
 		if err != nil {
-			return inspectDoneMsg{err: err}
+			return inspectDoneMsg{seq: seq, err: err}
 		}
 		defer f.Close()
 
@@ -1019,7 +1188,7 @@ func (m *model) inspectRefCmd(ref, pickExpr string) tea.Cmd {
 			HeaderMode: shrink.HeadersAll,
 		})
 		if err != nil {
-			return inspectDoneMsg{err: err}
+			return inspectDoneMsg{seq: seq, err: err}
 		}
 		var pickOut string
 		if strings.TrimSpace(pickExpr) != "" {
@@ -1033,6 +1202,7 @@ func (m *model) inspectRefCmd(ref, pickExpr string) tea.Cmd {
 		}
 		diffText := computeDiffText(m.store, "@prev", meta.ID)
 		return inspectDoneMsg{
+			seq:      seq,
 			meta:     meta,
 			analysis: a,
 			raw:      prettyPreview(security.StripANSI(rawBuf.String())),
@@ -1295,8 +1465,8 @@ func (m model) viewSendScreen(w, availH int) string {
 	// 3. Response area OR calm ASCII + particle welcome canvas
 	if !m.hasResp && m.curErr == "" {
 		canvasH := availH - lipgloss.Height(strings.Join(parts, "\n")) - 2
-		if canvasH < 10 {
-			canvasH = 10
+		if canvasH < 4 {
+			canvasH = 4
 		}
 		var statsLine string
 		if m.stats.Requests > 0 {
@@ -1312,7 +1482,7 @@ func (m model) viewSendScreen(w, availH int) string {
 		return lipgloss.JoinVertical(lipgloss.Left, parts...)
 	}
 
-	// Response header row: Status · Latency · Token Savings · View pills
+	// Response header row: Status · Latency · Token Savings · View pills (uses cached savings — zero work per tick!)
 	var metaChips []string
 	if m.hasResp {
 		metaChips = append(metaChips,
@@ -1320,14 +1490,8 @@ func (m model) viewSendScreen(w, availH int) string {
 			m.theme.infoBadge.Render(fmt.Sprintf("%dms", m.curMeta.Timings.TotalMs)),
 			m.theme.infoBadge.Render("ref:"+m.curMeta.ID),
 		)
-		if m.curAnalysis != nil {
-			rawTok := estimateRawTokens(m.curMeta)
-			sumTok := int64(shrink.EstimateTokens(agent.FormatResponse(m.curMeta, m.curAnalysis, agent.FormatOptions{MaxTokens: 500})))
-			if rawTok > sumTok && rawTok > 0 {
-				savedTok := rawTok - sumTok
-				savedPct := (savedTok * 100) / rawTok
-				metaChips = append(metaChips, m.theme.saveBadge.Render(fmt.Sprintf("↓%s tok (%d%%)", formatTokenCount(savedTok), savedPct)))
-			}
+		if m.curSavedTok > 0 {
+			metaChips = append(metaChips, m.theme.saveBadge.Render(fmt.Sprintf("↓%s tok (%d%%)", formatTokenCount(m.curSavedTok), m.curSavedPct)))
 		}
 	}
 
@@ -1375,16 +1539,26 @@ func (m model) viewTestsScreen(w, availH int) string {
 	}
 
 	col := m.collections[m.colIdx]
-	leftW := w / 3
-	if leftW < 28 {
-		leftW = 28
-	}
-	rightW := w - leftW - 5
+	leftW, rightW := twoPaneWidths(w)
 
 	var rows []string
 	rows = append(rows, m.theme.title.Render(col.Name)+" "+m.theme.muted.Render(fmt.Sprintf("(%d/%d)", m.colIdx+1, len(m.collections))))
 	rows = append(rows, m.theme.hr(leftW-4))
-	for i, step := range col.Requests {
+
+	maxSteps := availH - 8
+	if maxSteps < 3 {
+		maxSteps = 3
+	}
+	stepStart := 0
+	if m.stepIdx >= maxSteps {
+		stepStart = m.stepIdx - maxSteps + 1
+	}
+	stepEnd := stepStart + maxSteps
+	if stepEnd > len(col.Requests) {
+		stepEnd = len(col.Requests)
+	}
+	for i := stepStart; i < stepEnd; i++ {
+		step := col.Requests[i]
 		icon := m.theme.muted.Render("○")
 		if res, ok := m.stepStatus[step.Name]; ok {
 			if res.Passed {
@@ -1442,34 +1616,36 @@ func (m model) viewHistoryScreen(w, availH int) string {
 		return m.theme.card.Width(w - 2).Height(availH - 2).Render(msg)
 	}
 
-	leftW := w / 3
-	if leftW < 30 {
-		leftW = 30
-	}
-	rightW := w - leftW - 5
+	leftW, rightW := twoPaneWidths(w)
 
 	var rows []string
 	rows = append(rows, m.theme.title.Render("Recent Requests")+" "+m.theme.muted.Render(fmt.Sprintf("(%d)", len(m.history))))
 	rows = append(rows, m.theme.hr(leftW-4))
 	maxRows := availH - 7
-	if maxRows < 5 {
-		maxRows = 5
+	if maxRows < 3 {
+		maxRows = 3
 	}
-	for i, e := range m.history {
-		if i >= maxRows {
-			break
-		}
+	startIdx := 0
+	if m.historyIdx >= maxRows {
+		startIdx = m.historyIdx - maxRows + 1
+	}
+	endIdx := startIdx + maxRows
+	if endIdx > len(m.history) {
+		endIdx = len(m.history)
+	}
+	for i := startIdx; i < endIdx; i++ {
+		e := m.history[i]
 		bar := m.theme.dimBar.Render(" ")
 		if i == m.historyIdx {
 			bar = m.theme.accentBar.Render("┃")
 		}
 		u := e.URL
 		maxU := leftW - 18
-		if maxU < 10 {
-			maxU = 10
+		if maxU < 8 {
+			maxU = 8
 		}
 		if len(u) > maxU {
-			u = u[:maxU-1] + "…"
+			u = shrink.SafeUTF8Slice(u, maxU-1) + "…"
 		}
 		codeStyle := m.theme.pass
 		if e.StatusCode >= 400 {
@@ -1511,7 +1687,7 @@ func (m model) viewFooter(w int) string {
 			m.theme.hint("↑/↓", "Select"),
 			m.theme.hint("Enter", "Run step"),
 			m.theme.hint("r", "Run all"),
-			m.theme.hint("1-3", "Views"),
+			m.theme.hint("1-4", "Views"),
 			m.theme.hint("q", "Quit"),
 		}
 	case viewHistory:

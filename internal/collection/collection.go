@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -84,7 +85,7 @@ type RunReport struct {
 // RunOptions configures collection execution.
 type RunOptions struct {
 	Env      string
-	Only     string // Run only step matching this name (plus earlier steps if needed? exact match when set)
+	Only     string
 	FailFast bool
 	Vars     map[string]string
 	Insecure bool
@@ -156,7 +157,8 @@ func Discover(dir string) []string {
 	return found
 }
 
-// BuildVars resolves variables in priority order: .env < os.Environ < collection.Vars < environment < CLI overrides.
+// BuildVars resolves variables deterministically in priority order:
+// .env < os.Environ < collection.Vars < environment < CLI overrides.
 func (c *Collection) BuildVars(baseDir, envName string, overrides map[string]string, redactor *security.Redactor) (map[string]string, string) {
 	if envName == "" {
 		envName = c.Env
@@ -165,21 +167,33 @@ func (c *Collection) BuildVars(baseDir, envName string, overrides map[string]str
 	if c.BaseURL != "" {
 		vars["base_url"] = c.BaseURL
 	}
-	for k, v := range c.Vars {
-		vars[k] = Interpolate(v, vars)
-		if security.IsSensitiveKey(k) {
-			redactor.Register(k, vars[k])
+	applyLayer := func(layer map[string]string) {
+		if len(layer) == 0 {
+			return
 		}
-	}
-	if envName != "" && c.Environments != nil {
-		if envVars, ok := c.Environments[envName]; ok {
-			for k, v := range envVars {
-				vars[k] = Interpolate(v, vars)
-				if security.IsSensitiveKey(k) {
-					redactor.Register(k, vars[k])
-				}
+		keys := make([]string, 0, len(layer))
+		for k := range layer {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		// Copy raw values first, then perform 2 deterministic interpolation passes so cross-references resolve regardless of order.
+		for _, k := range keys {
+			vars[k] = layer[k]
+		}
+		for pass := 0; pass < 2; pass++ {
+			for _, k := range keys {
+				vars[k] = Interpolate(vars[k], vars)
 			}
 		}
+		for _, k := range keys {
+			if security.IsSensitiveKey(k) {
+				redactor.Register(k, vars[k])
+			}
+		}
+	}
+	applyLayer(c.Vars)
+	if envName != "" && c.Environments != nil {
+		applyLayer(c.Environments[envName])
 	}
 	for k, v := range overrides {
 		vars[k] = v
@@ -268,10 +282,18 @@ func ExecuteStep(
 
 	headers := make(http.Header)
 	for k, v := range col.Headers {
-		headers.Set(k, Interpolate(v, vars))
+		val := Interpolate(v, vars)
+		headers.Set(k, val)
+		if redactor != nil && security.IsSensitiveHeader(k) {
+			redactor.RegisterHeaderSecrets(k, val)
+		}
 	}
 	for k, v := range step.Headers {
-		headers.Set(k, Interpolate(v, vars))
+		val := Interpolate(v, vars)
+		headers.Set(k, val)
+		if redactor != nil && security.IsSensitiveHeader(k) {
+			redactor.RegisterHeaderSecrets(k, val)
+		}
 	}
 
 	var bodyReader io.Reader
@@ -294,6 +316,16 @@ func ExecuteStep(
 		follow = *step.FollowRedirects
 	}
 
+	// Capture unredacted headers when step extracts headers (so sensitive headers like Set-Cookie / X-Auth-Token work!).
+	var rawRespHeaders http.Header
+	needHeaderExtract := false
+	for _, ex := range step.Extract {
+		if ex.Header != "" {
+			needHeaderExtract = true
+			break
+		}
+	}
+
 	req := httpclient.Request{
 		Method:          method,
 		URL:             rawURL,
@@ -302,6 +334,11 @@ func ExecuteStep(
 		Timeout:         timeout,
 		FollowRedirects: follow,
 		Insecure:        insecure,
+	}
+	if needHeaderExtract {
+		req.OnRawHeaders = func(h http.Header) {
+			rawRespHeaders = h
+		}
 	}
 
 	// Capture bounded body bytes only when assertions or JSON extractions require them;
@@ -315,16 +352,19 @@ func ExecuteStep(
 	}
 
 	var (
-		captured []byte
-		analysis *shrink.Analysis
+		captured          []byte
+		capturedTruncated bool
+		analysis          *shrink.Analysis
 	)
 	res, err := client.Do(ctx, req, st, redactor, func(meta store.EntryMeta, body io.Reader) error {
 		if needBodyBuf {
 			var buf bytes.Buffer
-			tee := io.TeeReader(body, &limitedBuf{w: &buf, max: 4 * 1024 * 1024})
+			lb := &limitedBuf{w: &buf, max: 4 * 1024 * 1024}
+			tee := io.TeeReader(body, lb)
 			a, aErr := shrink.Analyze(meta, tee, shrink.Options{MaxTokens: 400})
 			analysis = a
 			captured = buf.Bytes()
+			capturedTruncated = lb.truncated
 			return aErr
 		}
 		a, aErr := shrink.Analyze(meta, body, shrink.Options{MaxTokens: 400})
@@ -338,7 +378,7 @@ func ExecuteStep(
 		URL:    redactor.RedactURL(rawURL),
 	}
 	if err != nil {
-		stepRes.Error = err.Error()
+		stepRes.Error = redactor.RedactString(err.Error())
 		stepRes.Passed = false
 		return stepRes
 	}
@@ -350,10 +390,15 @@ func ExecuteStep(
 	stepRes.Meta = res.Meta
 
 	// Extract values for downstream chaining (never printed!).
+	registeredNewSecret := false
 	for varName, ex := range step.Extract {
 		var extracted string
 		if ex.Header != "" {
-			extracted = res.Meta.Headers.Get(ex.Header)
+			if rawRespHeaders != nil {
+				extracted = rawRespHeaders.Get(ex.Header)
+			} else {
+				extracted = res.Meta.Headers.Get(ex.Header)
+			}
 		} else if ex.Path != "" && len(captured) > 0 {
 			val, pErr := shrink.Pick(bytes.NewReader(captured), ex.Path)
 			if pErr == nil && val != nil {
@@ -362,9 +407,28 @@ func ExecuteStep(
 		}
 		if extracted != "" {
 			vars[varName] = extracted
-			if ex.Secret || security.IsSensitiveKey(varName) {
-				redactor.Register(varName, extracted)
+			if ex.Secret || security.IsSensitiveKey(varName) || (ex.Header != "" && security.IsSensitiveHeader(ex.Header)) {
+				if redactor != nil {
+					if ex.Header != "" {
+						redactor.RegisterHeaderSecrets(ex.Header, extracted)
+					}
+					redactor.Register(varName, extracted)
+				}
+				registeredNewSecret = true
 			}
+		}
+	}
+
+	// Scrub newly extracted secrets from the cached body on disk & in-memory analysis so plaintext tokens never linger!
+	if registeredNewSecret && redactor != nil {
+		if st != nil && res.Meta.ID != "" {
+			_ = st.ReRedactBody(res.Meta.ID, redactor)
+		}
+		if analysis != nil {
+			analysis.Sample = redactor.RedactString(analysis.Sample)
+			analysis.Text = redactor.RedactString(analysis.Text)
+			analysis.Picked = redactor.RedactString(analysis.Picked)
+			analysis.ErrorHint = redactor.RedactString(analysis.ErrorHint)
 		}
 	}
 
@@ -372,9 +436,21 @@ func ExecuteStep(
 	if step.Assert != nil {
 		spec := interpolateAssert(*step.Assert, vars)
 		stepRes.Failures = assert.Evaluate(spec, res.Meta, captured)
+		if capturedTruncated && len(stepRes.Failures) > 0 {
+			stepRes.Failures = append(stepRes.Failures, assert.Failure{
+				Check:    "body_capture",
+				Expected: "<=4MB",
+				Actual:   "truncated at 4MB cap",
+			})
+		}
+		if redactor != nil {
+			for i := range stepRes.Failures {
+				stepRes.Failures[i].Expected = redactor.RedactString(stepRes.Failures[i].Expected)
+				stepRes.Failures[i].Actual = redactor.RedactString(stepRes.Failures[i].Actual)
+			}
+		}
 		stepRes.Passed = len(stepRes.Failures) == 0
 	} else {
-		// Default expectation when no explicit assert block: HTTP 2xx/3xx.
 		if res.Meta.StatusCode >= 400 {
 			stepRes.Failures = []assert.Failure{{
 				Check:    "status",
@@ -415,6 +491,12 @@ func interpolateAny(v any, vars map[string]string) any {
 			out[k] = interpolateAny(val, vars)
 		}
 		return out
+	case map[any]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[fmt.Sprint(k)] = interpolateAny(val, vars)
+		}
+		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, val := range x {
@@ -434,10 +516,25 @@ func interpolateAssert(spec assert.Spec, vars map[string]string) assert.Spec {
 		}
 		spec.Headers = h
 	}
+	if len(spec.Contains) > 0 {
+		c := make([]string, len(spec.Contains))
+		for i, s := range spec.Contains {
+			c[i] = Interpolate(s, vars)
+		}
+		spec.Contains = c
+	}
+	if len(spec.NotContains) > 0 {
+		nc := make([]string, len(spec.NotContains))
+		for i, s := range spec.NotContains {
+			nc[i] = Interpolate(s, vars)
+		}
+		spec.NotContains = nc
+	}
 	if len(spec.JSON) > 0 {
 		jc := make([]assert.JSONCheck, len(spec.JSON))
 		copy(jc, spec.JSON)
 		for i := range jc {
+			jc[i].Path = Interpolate(jc[i].Path, vars)
 			if s, ok := jc[i].Equals.(string); ok {
 				jc[i].Equals = Interpolate(s, vars)
 			}
@@ -449,8 +546,9 @@ func interpolateAssert(spec assert.Spec, vars map[string]string) assert.Spec {
 }
 
 type limitedBuf struct {
-	w   *bytes.Buffer
-	max int
+	w         *bytes.Buffer
+	max       int
+	truncated bool
 }
 
 func (l *limitedBuf) Write(p []byte) (int, error) {
@@ -458,9 +556,12 @@ func (l *limitedBuf) Write(p []byte) (int, error) {
 	if rem > 0 {
 		if len(p) > rem {
 			l.w.Write(p[:rem])
+			l.truncated = true
 		} else {
 			l.w.Write(p)
 		}
+	} else if len(p) > 0 {
+		l.truncated = true
 	}
 	return len(p), nil
 }

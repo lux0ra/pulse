@@ -179,3 +179,88 @@ func TestTraceCapturesRedirectsAndRemoteAddr(t *testing.T) {
 		t.Fatalf("expected trace with proto/remoteAddr/1 redirect, got %+v", res.Meta.Trace)
 	}
 }
+
+func TestAuditHTTPRegressions(t *testing.T) {
+	// 1. Cross-origin redirect strips custom sensitive headers (X-Api-Key) and Authorization.
+	var leakedAuth, leakedKey string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakedAuth = r.Header.Get("Authorization")
+		leakedKey = r.Header.Get("X-Api-Key")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer targetSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redir":
+			http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusFound)
+		case "/always-503":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"overloaded"}`))
+		case "/host":
+			_, _ = w.Write([]byte(r.Host))
+		case "/evil-page":
+			w.Header().Set("Link", `<`+targetSrv.URL+`/steal>; rel="next"`)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"id":1}]}`))
+		}
+	}))
+	defer originSrv.Close()
+
+	client := NewClient()
+	red := security.NewRedactor()
+
+	hdrs := http.Header{
+		"Authorization": []string{"Bearer top_secret_bearer_123"},
+		"X-Api-Key":     []string{"sk_live_secret_key_999"},
+	}
+	_, err := client.Do(context.Background(), Request{
+		Method:          "GET",
+		URL:             originSrv.URL + "/redir",
+		Headers:         hdrs.Clone(),
+		FollowRedirects: true,
+	}, nil, red, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leakedAuth != "" || leakedKey != "" {
+		t.Fatalf("credentials leaked across origins: auth=%q key=%q", leakedAuth, leakedKey)
+	}
+
+	// 2. Final --retry attempt returns actual HTTP 503 response instead of transport error.
+	res503, err := client.Do(context.Background(), Request{
+		Method:     "GET",
+		URL:        originSrv.URL + "/always-503",
+		Retries:    1,
+		RetryDelay: 5 * time.Millisecond,
+	}, nil, red, nil)
+	if err != nil || res503 == nil || res503.Meta.StatusCode != 503 {
+		t.Fatalf("expected HTTP 503 response on final retry, got res=%+v err=%v", res503, err)
+	}
+
+	// 3. Custom Host header sets httpReq.Host.
+	var hostBody string
+	_, err = client.Do(context.Background(), Request{
+		Method:  "GET",
+		URL:     originSrv.URL + "/host",
+		Headers: http.Header{"Host": []string{"api.internal.local"}},
+	}, nil, red, func(_ store.EntryMeta, body io.Reader) error {
+		b, _ := io.ReadAll(body)
+		hostBody = string(b)
+		return nil
+	})
+	if err != nil || hostBody != "api.internal.local" {
+		t.Fatalf("custom Host header ignored: got %q (err=%v)", hostBody, err)
+	}
+
+	// 4. Cross-origin pagination Link is blocked.
+	pr, err := client.DoPaginated(context.Background(), Request{
+		Method:  "GET",
+		URL:     originSrv.URL + "/evil-page",
+		Headers: hdrs.Clone(),
+	}, 3, nil, red)
+	if err != nil || pr.Pages != 1 || !strings.Contains(pr.StopReason, "cross-origin") {
+		t.Fatalf("expected cross-origin pagination blocked at page 1, got %+v (err=%v)", pr, err)
+	}
+}

@@ -34,18 +34,21 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 	}
 
 	z := html.NewTokenizer(r)
+	z.SetMaxBuf(256 * 1024)
 	var (
-		b            strings.Builder
-		title        string
-		inTitle      bool
-		inPre        bool
-		inLink       bool
-		linkHref     string
-		linkText     strings.Builder
-		skipDepth    int
-		lastWasNL    = true
-		blankLines   = 0
+		b          strings.Builder
+		titleBuf   strings.Builder
+		inTitle    bool
+		inPre      bool
+		inLink     bool
+		linkHref   string
+		linkText   strings.Builder
+		skipStack  []string
+		lastWasNL  = true
+		blankLines = 0
+		tokensSeen = 0
 	)
+	const maxTokensScan = 200000
 
 	writeNL := func(double bool) {
 		if b.Len() == 0 {
@@ -80,7 +83,25 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 		}
 	}
 
-	for b.Len() < maxChars {
+	flushLink := func() {
+		if !inLink {
+			return
+		}
+		txt := collapseSpaces(linkText.String())
+		if txt != "" {
+			if len(linkHref) <= 80 {
+				writeText("[" + txt + "](" + linkHref + ")")
+			} else {
+				writeText(txt)
+			}
+		}
+		inLink = false
+		linkHref = ""
+		linkText.Reset()
+	}
+
+	for b.Len() < maxChars && tokensSeen < maxTokensScan {
+		tokensSeen++
 		tt := z.Next()
 		switch tt {
 		case html.ErrorToken:
@@ -88,13 +109,17 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 		case html.StartTagToken, html.SelfClosingTagToken:
 			nameBytes, hasAttr := z.TagName()
 			tag := strings.ToLower(string(nameBytes))
+			// Implicitly close unclosed <title> if body/head-ending tag appears.
+			if inTitle && (tag == "body" || tag == "h1" || tag == "div" || tag == "main" || tag == "p") {
+				inTitle = false
+			}
 			if skipHTMLTags[tag] {
 				if tt == html.StartTagToken {
-					skipDepth++
+					skipStack = append(skipStack, tag)
 				}
 				continue
 			}
-			if skipDepth > 0 {
+			if len(skipStack) > 0 {
 				continue
 			}
 			switch tag {
@@ -106,7 +131,7 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 			case "h2":
 				writeNL(true)
 				writeText("## ")
-			case "h3", "h4":
+			case "h3", "h4", "h5", "h6":
 				writeNL(true)
 				writeText("### ")
 			case "p", "div", "section", "article", "main", "tr":
@@ -125,6 +150,9 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 					writeText("`")
 				}
 			case "a":
+				if inLink {
+					flushLink()
+				}
 				if statusCode < 400 && hasAttr {
 					for {
 						k, v, more := z.TagAttr()
@@ -147,18 +175,21 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 			nameBytes, _ := z.TagName()
 			tag := strings.ToLower(string(nameBytes))
 			if skipHTMLTags[tag] {
-				if skipDepth > 0 {
-					skipDepth--
+				for i := len(skipStack) - 1; i >= 0; i-- {
+					if skipStack[i] == tag {
+						skipStack = skipStack[:i]
+						break
+					}
 				}
 				continue
 			}
-			if skipDepth > 0 {
+			if len(skipStack) > 0 {
 				continue
 			}
 			switch tag {
 			case "title":
 				inTitle = false
-			case "h1", "h2", "h3", "h4", "p", "li", "tr":
+			case "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "tr":
 				writeNL(false)
 			case "pre":
 				writeNL(false)
@@ -169,27 +200,21 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 					writeText("`")
 				}
 			case "a":
-				if inLink {
-					txt := collapseSpaces(linkText.String())
-					if txt != "" {
-						if len(linkHref) <= 80 {
-							writeText("[" + txt + "](" + linkHref + ")")
-						} else {
-							writeText(txt)
-						}
-					}
-					inLink = false
-					linkHref = ""
-				}
+				flushLink()
 			}
 
 		case html.TextToken:
-			if skipDepth > 0 {
+			if len(skipStack) > 0 {
 				continue
 			}
 			raw := string(z.Text())
 			if inTitle {
-				title = collapseSpaces(title + " " + raw)
+				if titleBuf.Len() < 256 {
+					if titleBuf.Len() > 0 {
+						titleBuf.WriteByte(' ')
+					}
+					titleBuf.WriteString(SafeUTF8Slice(raw, 256-titleBuf.Len()))
+				}
 				continue
 			}
 			if inPre {
@@ -201,10 +226,12 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 				continue
 			}
 			if inLink {
-				if linkText.Len() > 0 {
-					linkText.WriteByte(' ')
+				if linkText.Len() < 512 {
+					if linkText.Len() > 0 {
+						linkText.WriteByte(' ')
+					}
+					linkText.WriteString(SafeUTF8Slice(txt, 512-linkText.Len()))
 				}
-				linkText.WriteString(txt)
 				continue
 			}
 			if !lastWasNL && b.Len() > 0 {
@@ -218,6 +245,8 @@ func HTMLToMarkdown(r io.Reader, statusCode int, maxChars int) string {
 	}
 
 done:
+	flushLink()
+	title := collapseSpaces(titleBuf.String())
 	body := strings.TrimSpace(b.String())
 	if title != "" && !strings.Contains(body, title) {
 		if body == "" {
@@ -258,7 +287,11 @@ func (n *domNode) signature() string {
 }
 
 func (n *domNode) foldKey() string {
-	// Siblings with the same tag + classes fold together (even if each item has a unique id like item-1/item-2).
+	// Form controls (input/select/textarea/button) with distinct name/type/id should not be collapsed together.
+	switch n.tag {
+	case "input", "select", "textarea", "button":
+		return n.signature() + "|" + strings.Join(n.attrs, ",")
+	}
 	var b strings.Builder
 	b.WriteString(n.tag)
 	for _, c := range n.classes {
@@ -298,9 +331,10 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 		maxChars = 4096
 	}
 	z := html.NewTokenizer(r)
+	z.SetMaxBuf(256 * 1024)
 	root := &domNode{tag: "document", count: 1}
 	stack := []*domNode{root}
-	skipDepth := 0
+	var skipStack []string
 	totalNodes := 0
 	const maxNodes = 8000
 
@@ -312,13 +346,18 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 		case html.StartTagToken, html.SelfClosingTagToken:
 			nameBytes, hasAttr := z.TagName()
 			tag := strings.ToLower(string(nameBytes))
+			// HTML5 allows omitting </head>: seeing <body> implicitly closes <head>.
+			if tag == "body" && len(skipStack) > 0 && skipStack[len(skipStack)-1] == "head" {
+				skipStack = skipStack[:len(skipStack)-1]
+				continue
+			}
 			if domDropSubtree[tag] {
 				if tt == html.StartTagToken && !domVoidTags[tag] {
-					skipDepth++
+					skipStack = append(skipStack, tag)
 				}
 				continue
 			}
-			if skipDepth > 0 {
+			if len(skipStack) > 0 {
 				continue
 			}
 			if tag == "html" || tag == "body" {
@@ -342,12 +381,12 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 						node.classes = fields
 					case domKeepAttrs[k] && v != "":
 						if len(v) > 48 {
-							v = safeUTF8Slice(v, 45) + "..."
+							v = SafeUTF8Slice(v, 45) + "..."
 						}
 						node.attrs = append(node.attrs, fmt.Sprintf("%s=%q", k, v))
 					case strings.HasPrefix(k, "data-") && v != "" && dataAttrs < 2:
 						if len(v) > 32 {
-							v = safeUTF8Slice(v, 29) + "..."
+							v = SafeUTF8Slice(v, 29) + "..."
 						}
 						node.attrs = append(node.attrs, fmt.Sprintf("%s=%q", k, v))
 						dataAttrs++
@@ -362,7 +401,7 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 			parent.children = append(parent.children, node)
 			totalNodes++
 
-			if tt == html.StartTagToken && !domVoidTags[tag] && len(stack) < 16 {
+			if tt == html.StartTagToken && !domVoidTags[tag] && len(stack) < 32 {
 				stack = append(stack, node)
 			}
 
@@ -370,12 +409,15 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 			nameBytes, _ := z.TagName()
 			tag := strings.ToLower(string(nameBytes))
 			if domDropSubtree[tag] {
-				if skipDepth > 0 {
-					skipDepth--
+				for i := len(skipStack) - 1; i >= 0; i-- {
+					if skipStack[i] == tag {
+						skipStack = skipStack[:i]
+						break
+					}
 				}
 				continue
 			}
-			if skipDepth > 0 || tag == "html" || tag == "body" {
+			if len(skipStack) > 0 || tag == "html" || tag == "body" {
 				continue
 			}
 			// Pop matching tag if on stack.
@@ -387,7 +429,7 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 			}
 
 		case html.TextToken:
-			if skipDepth > 0 || len(stack) == 0 {
+			if len(skipStack) > 0 || len(stack) == 0 {
 				continue
 			}
 			txt := collapseSpaces(string(z.Text()))
@@ -397,7 +439,7 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 			cur := stack[len(stack)-1]
 			if cur.text == "" {
 				if len(txt) > 36 {
-					txt = safeUTF8Slice(txt, 33) + "..."
+					txt = SafeUTF8Slice(txt, 33) + "..."
 				}
 				cur.text = txt
 			}
@@ -421,11 +463,9 @@ func foldDOMSiblings(n *domNode) {
 	if len(n.children) == 0 {
 		return
 	}
-	// First fold grandchildren recursively.
 	for _, ch := range n.children {
 		foldDOMSiblings(ch)
 	}
-	// Collapse repeated adjacent (or homogeneous) siblings with identical tag+classes.
 	folded := make([]*domNode, 0, len(n.children))
 	for _, ch := range n.children {
 		if len(folded) > 0 {
@@ -441,7 +481,7 @@ func foldDOMSiblings(n *domNode) {
 }
 
 func writeDOMNode(b *strings.Builder, n *domNode, depth int, maxChars int) {
-	if b.Len() >= maxChars || depth > 10 {
+	if b.Len() >= maxChars || depth > 14 {
 		return
 	}
 	// Skip completely empty structural wrapper divs/spans that have no id, no class, no attrs, no text, and 1 child — hoist child to save tokens!

@@ -116,3 +116,71 @@ requests:
 		t.Fatalf("extracted chain secret leaked into disk cache: %s", string(buf[:n]))
 	}
 }
+
+func TestAuditCollectionExtractHeaderAndScrubLoginCache(t *testing.T) {
+	const headerSecret = "hdr_secret_token_888777"
+	const bodySecret = "body_secret_token_555444"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login":
+			w.Header().Set("X-Auth-Token", headerSecret)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": bodySecret})
+		case "/verify":
+			if r.Header.Get("X-Auth-Token") != headerSecret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "hdr.pulse.yaml")
+	yamlContent := `name: Header Secret Flow
+base_url: ` + srv.URL + `
+requests:
+  - name: login
+    method: POST
+    url: "{{base_url}}/login"
+    extract:
+      sess_hdr:
+        header: X-Auth-Token
+        secret: true
+      sess_body:
+        path: $.token
+        secret: true
+    assert:
+      status: 200
+  - name: verify
+    method: GET
+    url: "{{base_url}}/verify"
+    headers:
+      X-Auth-Token: "{{sess_hdr}}"
+    assert:
+      status: 200
+`
+	_ = os.WriteFile(yamlPath, []byte(yamlContent), 0o600)
+	col, err := collection.Load(yamlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := store.Open(filepath.Join(dir, "cache"))
+	rep, err := collection.Run(context.Background(), col, httpclient.NewClient(), st, collection.RunOptions{})
+	if err != nil || rep.Failed != 0 || rep.Passed != 2 {
+		t.Fatalf("expected sensitive header extract chain to pass 2/2, got %+v (err=%v)", rep, err)
+	}
+	// Login step's cached body must be re-scrubbed so bodySecret is NOT plaintext on disk.
+	f, _, err := st.OpenBody(rep.Steps[0].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1024)
+	n, _ := f.Read(buf)
+	_ = f.Close()
+	if strings.Contains(string(buf[:n]), bodySecret) {
+		t.Fatalf("login step extracted secret leaked in cache file: %s", string(buf[:n]))
+	}
+}

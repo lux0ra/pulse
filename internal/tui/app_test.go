@@ -113,3 +113,59 @@ func TestTUILongResponseHeadersNeverOverflowHeightOrWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditTUISmallTerminalsFocusMouseAndHeaders(t *testing.T) {
+	m := newModel("1.1.0-test")
+
+	// 1. Small terminals (40x15, 60x20, 80x24) must render all views & overlays without panic or overflow.
+	for _, sz := range [][2]int{{40, 15}, {60, 20}, {80, 24}} {
+		w, h := sz[0], sz[1]
+		updated, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+		m = updated.(model)
+		for i := range viewTitles {
+			m.view = viewMode(i)
+			m.resizeLayout()
+			v := m.View()
+			lines := strings.Split(v, "\n")
+			if len(lines) > h {
+				t.Fatalf("size %dx%d view %d exceeded height: %d > %d", w, h, i, len(lines), h)
+			}
+			for ln, line := range lines {
+				if lw := lipgloss.Width(line); lw > w {
+					t.Fatalf("size %dx%d view %d line %d overflowed width: %d > %d", w, h, i, ln+1, lw, w)
+				}
+			}
+		}
+	}
+
+	// 2. Closing Command Palette / Env modal restores focus to URL input (no focus trap).
+	m.view = viewSend
+	m.setFocus(0)
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
+	m = updated.(model)
+	if !m.showPalette {
+		t.Fatalf("expected palette open")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(model)
+	if m.showPalette || !m.urlInput.Focused() {
+		t.Fatalf("expected focus restored to urlInput after closing palette")
+	}
+
+	// 3. Mouse clicks while modal is open are ignored; clicking Raw/Diff sub-tabs hits the right tab.
+	m.showEnvModal = true
+	m.methodIdx = 0
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 3, Y: 3})
+	m = updated.(model)
+	if m.methodIdx != 0 {
+		t.Fatalf("mouse click leaked through open Env modal")
+	}
+	m.showEnvModal = false
+
+	// 4. splitHeaderSpecs preserves commas inside Accept / Cache-Control values.
+	specs := splitHeaderSpecs("Accept: text/html, application/xhtml+xml, Cache-Control: no-cache, no-store")
+	if len(specs) != 2 || specs[0][0] != "Accept" || specs[0][1] != "text/html, application/xhtml+xml" ||
+		specs[1][0] != "Cache-Control" || specs[1][1] != "no-cache, no-store" {
+		t.Fatalf("splitHeaderSpecs broke comma values: %+v", specs)
+	}
+}

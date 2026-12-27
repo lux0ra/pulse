@@ -92,3 +92,55 @@ func TestMCPInstallUninstallAntigravityCodexClaudeCode(t *testing.T) {
 		t.Fatalf("Codex uninstall broke config:\n%s", codexRaw2)
 	}
 }
+
+func TestAuditMCPInstallNullJSONTOMLCommentsAndSymlink(t *testing.T) {
+	home := t.TempDir()
+
+	// 1. JSON file containing literal `null` must NOT panic.
+	claudePath := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(claudePath, []byte("null\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	targets := DetectClients(home, "")
+	for _, c := range targets {
+		if c.ID == "claude" {
+			if err := InstallClient(c, "/usr/local/bin/pulse"); err != nil {
+				t.Fatalf("InstallClient on null JSON failed: %v", err)
+			}
+		}
+	}
+
+	// 2. Codex TOML with inline comments & quoted section must NOT create duplicate table, and symlink must survive.
+	realDir := t.TempDir()
+	realCodex := filepath.Join(realDir, "config.toml")
+	seed := "[ mcp_servers.\"pulse\" ] # existing comment\ncommand_timeout = 30\ncommand = \"/old/pulse\" # old\nargs = [\"mcp\"]\n"
+	if err := os.WriteFile(realCodex, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(home, ".codex")
+	_ = os.MkdirAll(codexDir, 0o755)
+	codexLink := filepath.Join(codexDir, "config.toml")
+	if err := os.Symlink(realCodex, codexLink); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	targets = DetectClients(home, "")
+	for _, c := range targets {
+		if c.ID == "codex" {
+			if !c.Installed || c.InstalledCmd != "/old/pulse" {
+				t.Fatalf("failed to detect commented/quoted TOML section: %+v", c)
+			}
+			if err := InstallClient(c, "/new/pulse"); err != nil {
+				t.Fatalf("InstallClient(codex): %v", err)
+			}
+		}
+	}
+	// Verify symlink preserved and only 1 pulse table exists.
+	if info, err := os.Lstat(codexLink); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dotfiles symlink was broken by atomic write")
+	}
+	raw, _ := os.ReadFile(realCodex)
+	if strings.Count(string(raw), "mcp_servers") != 1 || !strings.Contains(string(raw), `"/new/pulse"`) {
+		t.Fatalf("duplicate or broken TOML section:\n%s", raw)
+	}
+}

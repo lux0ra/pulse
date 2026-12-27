@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lux0ra/pulse/internal/security"
@@ -62,8 +63,9 @@ type EntryMeta struct {
 	Truncated   bool        `json:"truncated,omitempty"`
 }
 
-// Store is a lightweight, zero-SQLite disk cache with 0600 permissions.
+// Store is a lightweight, thread-safe, zero-SQLite disk cache with 0600 permissions.
 type Store struct {
+	mu       sync.Mutex
 	dir      string
 	maxBytes int64
 	maxAge   time.Duration
@@ -85,7 +87,15 @@ func Open(dir string) (*Store, error) {
 	if dir == "" {
 		dir = DefaultDir()
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("cache dir %q must not be a symlink", dir)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("cache path %q is not a directory", dir)
+		}
+		_ = os.Chmod(dir, 0o700)
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
 	return &Store{
@@ -97,6 +107,9 @@ func Open(dir string) (*Store, error) {
 
 // Dir returns the cache directory path.
 func (s *Store) Dir() string {
+	if s == nil {
+		return ""
+	}
 	return s.dir
 }
 
@@ -115,9 +128,26 @@ type WriteSession struct {
 
 // BeginWrite starts streaming a new cached response body.
 func (s *Store) BeginWrite(redactor *security.Redactor) (*WriteSession, error) {
-	id := newRefID()
-	tmpPath := filepath.Join(s.dir, id+".body.tmp")
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if s == nil {
+		return nil, errors.New("cache store is nil")
+	}
+	var (
+		id      string
+		tmpPath string
+		f       *os.File
+		err     error
+	)
+	for attempt := 0; attempt < 5; attempt++ {
+		id = newRefID()
+		tmpPath = filepath.Join(s.dir, id+".body.tmp")
+		f, err = os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +164,7 @@ func (s *Store) BeginWrite(redactor *security.Redactor) (*WriteSession, error) {
 	}, nil
 }
 
-// ID returns the assigned handle (e.g. r_7f3a1c).
+// ID returns the assigned handle (e.g. r_7f3a1c9b2e01).
 func (ws *WriteSession) ID() string {
 	return ws.id
 }
@@ -170,6 +200,11 @@ func (ws *WriteSession) Commit(meta EntryMeta) (EntryMeta, error) {
 		_ = os.Remove(ws.tmpPath)
 		return meta, err
 	}
+	if err := ws.file.Sync(); err != nil {
+		_ = ws.file.Close()
+		_ = os.Remove(ws.tmpPath)
+		return meta, err
+	}
 	if err := ws.file.Close(); err != nil {
 		_ = os.Remove(ws.tmpPath)
 		return meta, err
@@ -193,18 +228,76 @@ func (ws *WriteSession) Commit(meta EntryMeta) (EntryMeta, error) {
 		return meta, err
 	}
 	metaPath := filepath.Join(ws.store.dir, ws.id+".meta.json")
-	if err := os.WriteFile(metaPath, metaBytes, 0o600); err != nil {
+	if err := atomicWriteFile(metaPath, metaBytes, 0o600); err != nil {
 		return meta, err
 	}
 
-	ws.store.appendIndex(meta.ID)
-	ws.store.evict()
+	ws.store.mu.Lock()
+	ws.store.appendIndexLocked(meta.ID)
+	ws.store.evictLocked()
+	ws.store.mu.Unlock()
 	return meta, nil
+}
+
+// ReRedactBody re-scrubs a cached response body on disk after newly discovered secrets
+// (e.g. from collection `extract: secret: true`) are registered in redactor.
+func (s *Store) ReRedactBody(ref string, redactor *security.Redactor) error {
+	if s == nil || redactor == nil {
+		return nil
+	}
+	id, err := s.resolveID(ref)
+	if err != nil {
+		return err
+	}
+	bodyPath := filepath.Join(s.dir, id+".body")
+	src, err := os.Open(bodyPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	tmpFile, err := os.CreateTemp(s.dir, ".reredact-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = tmpFile.Chmod(0o600)
+
+	rw := redactor.NewRedactingWriter(tmpFile)
+	if _, err := io.Copy(rw, src); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := rw.Close(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, bodyPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // Resolve translates handles like "@last", "@prev", "@-2", or "r_7f3a1c" into an EntryMeta.
 func (s *Store) Resolve(ref string) (EntryMeta, error) {
 	var zero EntryMeta
+	if s == nil {
+		return zero, errors.New("cache unavailable")
+	}
 	id, err := s.resolveID(ref)
 	if err != nil {
 		return zero, err
@@ -217,11 +310,18 @@ func (s *Store) Resolve(ref string) (EntryMeta, error) {
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return zero, fmt.Errorf("corrupt cache meta %q: %w", ref, err)
 	}
+	// Strictly prevent tampered meta.ID from escaping the cache directory.
+	if meta.ID != id || !isValidRefID(meta.ID) {
+		return zero, fmt.Errorf("corrupt cache meta %q: id mismatch", ref)
+	}
 	return meta, nil
 }
 
 // OpenBody opens the cached response body for streaming reads.
 func (s *Store) OpenBody(ref string) (*os.File, EntryMeta, error) {
+	if s == nil {
+		return nil, EntryMeta{}, errors.New("cache unavailable")
+	}
 	meta, err := s.Resolve(ref)
 	if err != nil {
 		return nil, EntryMeta{}, err
@@ -235,7 +335,12 @@ func (s *Store) OpenBody(ref string) (*os.File, EntryMeta, error) {
 
 // List returns recent cached entries, newest first.
 func (s *Store) List(limit int) ([]EntryMeta, error) {
-	ids := s.readIndex()
+	if s == nil {
+		return nil, errors.New("cache unavailable")
+	}
+	s.mu.Lock()
+	ids := s.readIndexLocked()
+	s.mu.Unlock()
 	if limit <= 0 || limit > len(ids) {
 		limit = len(ids)
 	}
@@ -251,6 +356,11 @@ func (s *Store) List(limit int) ([]EntryMeta, error) {
 
 // Clear removes all cached responses and token stats.
 func (s *Store) Clear() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return err
@@ -263,6 +373,11 @@ func (s *Store) Clear() error {
 
 // ClearHistory removes all cached responses and schema cache while preserving token stats.
 func (s *Store) ClearHistory() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return err
@@ -281,6 +396,8 @@ func (s *Store) ResetStats() error {
 	if s == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	err := os.Remove(filepath.Join(s.dir, "stats.json"))
 	if os.IsNotExist(err) {
 		return nil
@@ -297,6 +414,9 @@ func (s *Store) CheckSchemaSeen(endpointKey, schema string) (same bool, hashID s
 	sum := sha256.Sum256([]byte(schema))
 	hashID = "s_" + hex.EncodeToString(sum[:2])
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	path := filepath.Join(s.dir, "schemas.json")
 	m := make(map[string]string)
 	if raw, err := os.ReadFile(path); err == nil {
@@ -305,13 +425,12 @@ func (s *Store) CheckSchemaSeen(endpointKey, schema string) (same bool, hashID s
 	if prev, ok := m[endpointKey]; ok && prev == hashID {
 		return true, hashID
 	}
-	// Cap map size to stay tiny.
 	if len(m) > 200 {
 		m = make(map[string]string)
 	}
 	m[endpointKey] = hashID
 	if b, err := json.Marshal(m); err == nil {
-		_ = os.WriteFile(path, b, 0o600)
+		_ = atomicWriteFile(path, b, 0o600)
 	}
 	return false, hashID
 }
@@ -344,6 +463,12 @@ func (s *Store) ReadStats() TokenStats {
 	if s == nil {
 		return TokenStats{}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readStatsLocked()
+}
+
+func (s *Store) readStatsLocked() TokenStats {
 	data, err := os.ReadFile(filepath.Join(s.dir, "stats.json"))
 	if err != nil {
 		return TokenStats{}
@@ -361,12 +486,14 @@ func (s *Store) RecordSavings(rawTokens, pulseTokens int64) TokenStats {
 	if rawTokens < pulseTokens {
 		rawTokens = pulseTokens
 	}
-	ts := s.ReadStats()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ts := s.readStatsLocked()
 	ts.Requests++
 	ts.RawTokens += rawTokens
 	ts.PulseTokens += pulseTokens
 	if b, err := json.Marshal(ts); err == nil {
-		_ = os.WriteFile(filepath.Join(s.dir, "stats.json"), b, 0o600)
+		_ = atomicWriteFile(filepath.Join(s.dir, "stats.json"), b, 0o600)
 	}
 	return ts
 }
@@ -374,14 +501,18 @@ func (s *Store) RecordSavings(rawTokens, pulseTokens int64) TokenStats {
 func (s *Store) resolveID(ref string) (string, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" || ref == "@last" || ref == "last" {
-		ids := s.readIndex()
+		s.mu.Lock()
+		ids := s.readIndexLocked()
+		s.mu.Unlock()
 		if len(ids) == 0 {
 			return "", errors.New("cache is empty; run a request first")
 		}
 		return ids[len(ids)-1], nil
 	}
 	if ref == "@prev" || ref == "prev" {
-		ids := s.readIndex()
+		s.mu.Lock()
+		ids := s.readIndexLocked()
+		s.mu.Unlock()
 		if len(ids) < 2 {
 			return "", errors.New("no previous request in cache")
 		}
@@ -392,25 +523,39 @@ func (s *Store) resolveID(ref string) (string, error) {
 		if err != nil || n < 1 {
 			return "", fmt.Errorf("invalid relative ref %q", ref)
 		}
-		ids := s.readIndex()
+		s.mu.Lock()
+		ids := s.readIndexLocked()
+		s.mu.Unlock()
 		idx := len(ids) - 1 - n
 		if idx < 0 || idx >= len(ids) {
 			return "", fmt.Errorf("cache ref %q out of range (have %d entries)", ref, len(ids))
 		}
 		return ids[idx], nil
 	}
-	// Sanitize direct ref ID against path traversal.
-	if strings.ContainsAny(ref, "/\\..") {
+	if !isValidRefID(ref) {
 		return "", fmt.Errorf("invalid ref %q", ref)
 	}
 	return ref, nil
+}
+
+func isValidRefID(ref string) bool {
+	if !strings.HasPrefix(ref, "r_") || len(ref) < 8 || len(ref) > 34 {
+		return false
+	}
+	for i := 2; i < len(ref); i++ {
+		c := ref[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) indexPath() string {
 	return filepath.Join(s.dir, "index.json")
 }
 
-func (s *Store) readIndex() []string {
+func (s *Store) readIndexLocked() []string {
 	data, err := os.ReadFile(s.indexPath())
 	if err != nil {
 		return nil
@@ -422,7 +567,7 @@ func (s *Store) readIndex() []string {
 	return ids
 }
 
-func (s *Store) writeIndex(ids []string) {
+func (s *Store) writeIndexLocked(ids []string) {
 	if len(ids) > MaxIndexEntries {
 		ids = ids[len(ids)-MaxIndexEntries:]
 	}
@@ -430,16 +575,16 @@ func (s *Store) writeIndex(ids []string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(s.indexPath(), data, 0o600)
+	_ = atomicWriteFile(s.indexPath(), data, 0o600)
 }
 
-func (s *Store) appendIndex(id string) {
-	ids := s.readIndex()
+func (s *Store) appendIndexLocked(id string) {
+	ids := s.readIndexLocked()
 	ids = append(ids, id)
-	s.writeIndex(ids)
+	s.writeIndexLocked(ids)
 }
 
-func (s *Store) evict() {
+func (s *Store) evictLocked() {
 	type item struct {
 		id      string
 		modTime time.Time
@@ -451,16 +596,24 @@ func (s *Store) evict() {
 	}
 	byID := make(map[string]*item)
 	var total int64
+	tmpCutoff := time.Now().Add(-1 * time.Hour)
 	for _, e := range entries {
 		name := e.Name()
-		if name == "index.json" || name == "stats.json" || name == "schemas.json" || strings.HasSuffix(name, ".tmp") {
+		if name == "index.json" || name == "stats.json" || name == "schemas.json" {
 			continue
 		}
-		id := strings.TrimSuffix(strings.TrimSuffix(name, ".meta.json"), ".body")
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
+		if strings.HasSuffix(name, ".tmp") {
+			// Clean up orphaned temp files older than 1 hour.
+			if info.ModTime().Before(tmpCutoff) {
+				_ = os.Remove(filepath.Join(s.dir, name))
+			}
+			continue
+		}
+		id := strings.TrimSuffix(strings.TrimSuffix(name, ".meta.json"), ".body")
 		it := byID[id]
 		if it == nil {
 			it = &item{id: id, modTime: info.ModTime()}
@@ -492,21 +645,56 @@ func (s *Store) evict() {
 		}
 	}
 	if len(removed) > 0 {
-		ids := s.readIndex()
+		ids := s.readIndexLocked()
 		kept := make([]string, 0, len(ids))
 		for _, id := range ids {
 			if !removed[id] {
 				kept = append(kept, id)
 			}
 		}
-		s.writeIndex(kept)
+		s.writeIndexLocked(kept)
 	}
 }
 
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".pulse-cache-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func newRefID() string {
-	var b [3]byte
+	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("r_%x", time.Now().UnixNano()&0xffffff)
+		return fmt.Sprintf("r_%012x", time.Now().UnixNano()&0xffffffffffff)
 	}
 	return "r_" + hex.EncodeToString(b[:])
 }

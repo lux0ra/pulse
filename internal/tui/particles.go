@@ -125,11 +125,11 @@ func renderTwoLineDotPulse(width, tick int) (string, string) {
 // renderWelcomeCanvas renders a calm, uncluttered welcome card with ASCII art and softly drifting
 // pink/purple particles in the empty space (shown ONLY before the first response arrives).
 func renderWelcomeCanvas(width, height, tick int, statsLine string) string {
-	if width < 36 {
-		width = 36
+	if width < 20 {
+		width = 20
 	}
-	if height < 10 {
-		height = 10
+	if height < 4 {
+		height = 4
 	}
 
 	art := []string{
@@ -140,7 +140,14 @@ func renderWelcomeCanvas(width, height, tick int, statsLine string) string {
 		`/_/    \____//_____/____/_____/   `,
 	}
 
-	pulseTop, pulseBot := renderTwoLineDotPulse(34, tick)
+	pulseW := 34
+	if width-4 < pulseW {
+		pulseW = width - 4
+		if pulseW < 10 {
+			pulseW = 10
+		}
+	}
+	pulseTop, pulseBot := renderTwoLineDotPulse(pulseW, tick)
 
 	// Deterministic sparse ambient particles positioned only in outer margins (never over text).
 	artW := 38
@@ -172,24 +179,37 @@ func renderWelcomeCanvas(width, height, tick int, statsLine string) string {
 
 	sparkleShades := []string{"#3B2F54", "#6D28D9", "#C084FC", "#F472B6", "#C084FC", "#6D28D9"}
 
-	// Compose centered content lines.
+	// Compose centered content lines (gracefully compact on tiny terminals).
 	contentLines := make([]string, 0, len(art)+7)
-	for _, line := range art {
-		contentLines = append(contentLines, renderGradientText(line, true))
+	if width >= 38 && height >= 10 {
+		for _, line := range art {
+			contentLines = append(contentLines, renderGradientText(line, true))
+		}
+		contentLines = append(contentLines, "")
+		contentLines = append(contentLines, pulseTop)
+		contentLines = append(contentLines, pulseBot)
+		contentLines = append(contentLines, "")
+	} else {
+		contentLines = append(contentLines, renderGradientText("PULSE", true))
 	}
-	contentLines = append(contentLines, "")
-	contentLines = append(contentLines, pulseTop)
-	contentLines = append(contentLines, pulseBot)
-	contentLines = append(contentLines, "")
-	contentLines = append(contentLines,
-		lipgloss.NewStyle().Foreground(lipgloss.Color(colSoftText)).Render("Enter a URL above and press ")+
-			lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Bold(true).Render("Enter")+
-			lipgloss.NewStyle().Foreground(lipgloss.Color(colSoftText)).Render(" to send"),
-	)
-	contentLines = append(contentLines,
-		lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("Responses are auto-folded, secret-redacted, and cached offline"),
-	)
-	if statsLine != "" {
+	if width >= 44 {
+		contentLines = append(contentLines,
+			lipgloss.NewStyle().Foreground(lipgloss.Color(colSoftText)).Render("Enter a URL above and press ")+
+				lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Bold(true).Render("Enter")+
+				lipgloss.NewStyle().Foreground(lipgloss.Color(colSoftText)).Render(" to send"),
+		)
+	} else {
+		contentLines = append(contentLines,
+			lipgloss.NewStyle().Foreground(lipgloss.Color(colSoftText)).Render("Enter URL & press ")+
+				lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Bold(true).Render("Enter"),
+		)
+	}
+	if width >= 62 && height >= 12 {
+		contentLines = append(contentLines,
+			lipgloss.NewStyle().Foreground(lipgloss.Color(colMuted)).Render("Responses are auto-folded, secret-redacted, and cached offline"),
+		)
+	}
+	if statsLine != "" && lipgloss.Width(statsLine) <= width {
 		contentLines = append(contentLines, "", statsLine)
 	}
 
@@ -204,6 +224,9 @@ func renderWelcomeCanvas(width, height, tick int, statsLine string) string {
 		var center string
 		if ci >= 0 && ci < len(contentLines) {
 			center = contentLines[ci]
+		}
+		if lipgloss.Width(center) > width {
+			center = lipgloss.NewStyle().MaxWidth(width).Render(center)
 		}
 		centerW := lipgloss.Width(center)
 		padL := (width - centerW) / 2

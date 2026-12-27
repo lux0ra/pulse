@@ -6,6 +6,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -16,6 +17,13 @@ import (
 	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/store"
 )
+
+type envKV struct {
+	Key string
+	Val string
+}
+
+var osc52Mu sync.Mutex
 
 // renderWaterfall renders a compact, color-coded 1-line HTTP timing waterfall bar
 // using the httptrace breakdown already collected by internal/http.
@@ -156,14 +164,20 @@ func highlightJSON(s string) string {
 	return b.String()
 }
 
-// copyOSC52 copies text to the system clipboard via ANSI OSC 52 (works locally and over SSH, 0 deps).
-func copyOSC52(text string) tea.Cmd {
+// copyOSC52 copies text to the system clipboard via ANSI OSC 52 on stderr (avoids racing
+// Bubble Tea's stdout renderer, works locally and over SSH, 0 extra deps).
+func copyOSC52(text string, interactive bool) tea.Cmd {
 	return func() tea.Msg {
+		if !interactive || text == "" {
+			return nil
+		}
 		if len(text) > 64*1024 {
 			text = text[:64*1024]
 		}
 		enc := base64.StdEncoding.EncodeToString([]byte(text))
-		_, _ = fmt.Fprintf(os.Stdout, "\x1b]52;c;%s\a", enc)
+		osc52Mu.Lock()
+		_, _ = fmt.Fprintf(os.Stderr, "\x1b]52;c;%s\a", enc)
+		osc52Mu.Unlock()
 		return nil
 	}
 }
@@ -208,7 +222,7 @@ func filterPalette(query string) []paletteItem {
 	return out
 }
 
-func collectEnvPreview(cols []*collection.Collection, envName string) []struct{ Key, Val string } {
+func collectEnvPreview(cols []*collection.Collection, envName string) []envKV {
 	red := security.NewRedactor()
 	arg := envName
 	if arg == "default" {
@@ -240,13 +254,13 @@ func collectEnvPreview(cols []*collection.Collection, envName string) []struct{ 
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	out := make([]struct{ Key, Val string }, 0, len(keys))
+	out := make([]envKV, 0, len(keys))
 	for _, k := range keys {
 		val := display[k]
 		if security.IsSensitiveKey(k) {
 			val = "[REDACTED]"
 		}
-		out = append(out, struct{ Key, Val string }{Key: k, Val: val})
+		out = append(out, envKV{Key: k, Val: val})
 	}
 	return out
 }
@@ -257,6 +271,7 @@ func (m model) updatePalette(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.showPalette = false
 		m.paletteInput.Blur()
+		m.restoreFocus()
 		return m, nil
 	case "up", "ctrl+p":
 		if m.paletteIdx > 0 {
@@ -274,6 +289,7 @@ func (m model) updatePalette(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.paletteIdx >= 0 && m.paletteIdx < len(items) {
 			return m.execPaletteAction(items[m.paletteIdx].id)
 		}
+		m.restoreFocus()
 		return m, nil
 	}
 	var cmd tea.Cmd
@@ -289,27 +305,35 @@ func (m model) execPaletteAction(id string) (tea.Model, tea.Cmd) {
 		return m, m.sendRequestCmd()
 	case "method":
 		m.methodIdx = (m.methodIdx + 1) % len(httpMethods)
+		m.restoreFocus()
 	case "extras":
 		m.view = viewSend
 		m.showExtras = !m.showExtras
 		m.resizeLayout()
+		m.restoreFocus()
 	case "filter":
 		if m.hasResp {
 			m.view = viewSend
 			m.showFilter = true
 			m.setFocus(4)
 			m.resizeLayout()
+		} else {
+			m.restoreFocus()
 		}
 	case "copy_resp":
 		if m.hasResp {
 			m.notice = "Copied response to clipboard"
-			return m, copyOSC52(m.currentResponseCopyText())
+			m.restoreFocus()
+			return m, copyOSC52(m.currentResponseCopyText(), m.interactive)
 		}
+		m.restoreFocus()
 	case "copy_curl":
 		if m.hasResp {
 			m.notice = "Copied curl command to clipboard"
-			return m, copyOSC52(curl.ExportCurl(m.curMeta))
+			m.restoreFocus()
+			return m, copyOSC52(curl.ExportCurl(m.curMeta), m.interactive)
 		}
+		m.restoreFocus()
 	case "view_send":
 		return m, m.switchView(viewSend)
 	case "view_tests":
@@ -320,6 +344,7 @@ func (m model) execPaletteAction(id string) (tea.Model, tea.Cmd) {
 		return m, m.switchView(viewMCP)
 	case "env":
 		m.showEnvModal = true
+		m.refreshEnvPreview()
 	case "clear_history":
 		if m.store != nil {
 			_ = m.store.ClearHistory()
@@ -327,12 +352,14 @@ func (m model) execPaletteAction(id string) (tea.Model, tea.Cmd) {
 			m.hasResp = false
 			m.notice = "History cleared (token stats kept)"
 		}
+		m.restoreFocus()
 	case "reset_stats":
 		if m.store != nil {
 			_ = m.store.ResetStats()
 			m.stats = m.store.ReadStats()
 			m.notice = "Token stats reset"
 		}
+		m.restoreFocus()
 	case "clear_cache":
 		if m.store != nil {
 			_ = m.store.Clear()
@@ -341,8 +368,14 @@ func (m model) execPaletteAction(id string) (tea.Model, tea.Cmd) {
 			m.hasResp = false
 			m.notice = "History and token stats cleared"
 		}
+		m.restoreFocus()
 	case "quit":
+		if m.cancelReq != nil {
+			m.cancelReq()
+		}
 		return m, tea.Quit
+	default:
+		m.restoreFocus()
 	}
 	return m, nil
 }
@@ -351,16 +384,19 @@ func (m model) updateEnvModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "q":
 		m.showEnvModal = false
+		m.restoreFocus()
 		return m, nil
 	case "j", "down":
 		if m.envIdx < len(m.envNames)-1 {
 			m.envIdx++
 			m.activeEnv = m.envNames[m.envIdx]
+			m.refreshEnvPreview()
 		}
 	case "k", "up":
 		if m.envIdx > 0 {
 			m.envIdx--
 			m.activeEnv = m.envNames[m.envIdx]
+			m.refreshEnvPreview()
 		}
 	case "enter":
 		if len(m.envNames) > 0 {
@@ -368,6 +404,7 @@ func (m model) updateEnvModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.notice = "Environment: " + m.activeEnv
 		}
 		m.showEnvModal = false
+		m.restoreFocus()
 	}
 	return m, nil
 }
@@ -377,7 +414,7 @@ func (m model) viewPaletteOverlay(w, availH int) string {
 	if boxW > 72 {
 		boxW = 72
 	}
-	if boxW < 40 {
+	if boxW < 34 {
 		boxW = w - 2
 	}
 
@@ -389,16 +426,22 @@ func (m model) viewPaletteOverlay(w, availH int) string {
 	rows = append(rows, "")
 
 	maxShow := availH - 8
-	if maxShow < 4 {
-		maxShow = 4
+	if maxShow < 3 {
+		maxShow = 3
 	}
 	if len(items) == 0 {
 		rows = append(rows, m.theme.muted.Render("No matching commands"))
 	}
-	for i, it := range items {
-		if i >= maxShow {
-			break
-		}
+	startIdx := 0
+	if m.paletteIdx >= maxShow {
+		startIdx = m.paletteIdx - maxShow + 1
+	}
+	endIdx := startIdx + maxShow
+	if endIdx > len(items) {
+		endIdx = len(items)
+	}
+	for i := startIdx; i < endIdx; i++ {
+		it := items[i]
 		bar := m.theme.dimBar.Render(" ")
 		title := m.theme.soft.Render(it.title)
 		if i == m.paletteIdx {
@@ -429,7 +472,7 @@ func (m model) viewEnvOverlay(w, availH int) string {
 	if boxW > 78 {
 		boxW = 78
 	}
-	if boxW < 40 {
+	if boxW < 34 {
 		boxW = w - 2
 	}
 
@@ -447,13 +490,13 @@ func (m model) viewEnvOverlay(w, availH int) string {
 	}
 	rows = append(rows, strings.Join(envChips, " "), "")
 
-	vars := collectEnvPreview(m.collections, m.activeEnv)
+	vars := m.envPreview
 	if len(vars) == 0 {
 		rows = append(rows, m.theme.muted.Render("No .env or collection variables defined for this environment."))
 	} else {
 		maxV := availH - 10
-		if maxV < 4 {
-			maxV = 4
+		if maxV < 3 {
+			maxV = 3
 		}
 		for i, kv := range vars {
 			if i >= maxV {
@@ -481,6 +524,12 @@ func (m model) currentResponseCopyText() string {
 		return agent.FormatResponse(m.curMeta, m.curAnalysis, agent.FormatOptions{MaxTokens: 500})
 	case 1:
 		return m.curAnalysis.Schema
+	case 2:
+		var b strings.Builder
+		for _, kv := range m.curAnalysis.Headers {
+			b.WriteString(kv.Key + ": " + kv.Value + "\n")
+		}
+		return strings.TrimSpace(b.String())
 	case 3:
 		return m.curRaw
 	case 4:
