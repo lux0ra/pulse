@@ -1,0 +1,34 @@
+name: Demo API Suite
+base_url: https://httpbin.org
+env: dev
+headers:
+  Accept: application/json
+environments:
+  dev:
+    base_url: https://httpbin.org
+  local:
+    base_url: http://localhost:8080
+requests:
+  - name: health-json
+    method: GET
+    url: "{{base_url}}/json"
+    assert:
+      status: 200
+      max_ms: 5000
+      json:
+        - path: $.slideshow.author
+          exists: true
+  - name: echo-post
+    method: POST
+    url: "{{base_url}}/post"
+    body:
+      hello: pulse
+      env: "{{base_url}}"
+    extract:
+      origin_ip:
+        path: $.origin
+    assert:
+      status: 200
+      json:
+        - path: $.json.hello
+          equals: pulse

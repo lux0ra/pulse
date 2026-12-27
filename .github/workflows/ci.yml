@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Build stripped binaries
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./pulse ./cmd/pulse
+          CGO_ENABLED=0 go build -trimpath -tags no_tui -ldflags="-s -w" -o ./pulse-lite ./cmd/pulse
+
+      - name: Run size, startup, RAM & token benchmarks
+        run: |
+          go run ./bench -pulse ./pulse -lite ./pulse-lite -enforce | tee bench-report.md
+          cat bench-report.md >> "$GITHUB_STEP_SUMMARY"
