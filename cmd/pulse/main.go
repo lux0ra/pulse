@@ -28,10 +28,11 @@ import (
 	"github.com/lux0ra/pulse/internal/snapshot"
 	"github.com/lux0ra/pulse/internal/spec"
 	"github.com/lux0ra/pulse/internal/store"
+	"github.com/lux0ra/pulse/internal/update"
 )
 
 var (
-	version = "1.0.2"
+	version = "1.0.3"
 	commit  = "local"
 )
 
@@ -99,6 +100,8 @@ func run(args []string) int {
 		return cmdHistory(args[1:])
 	case "cache":
 		return cmdCache(args[1:])
+	case "update", "upgrade":
+		return cmdUpdate(args[1:])
 	default:
 		if strings.HasPrefix(args[0], "http://") || strings.HasPrefix(args[0], "https://") {
 			return cmdRequest(http.MethodGet, args)
@@ -1747,6 +1750,49 @@ func cmdCache(args []string) int {
 	return agent.ExitOK
 }
 
+func cmdUpdate(args []string) int {
+	var (
+		checkOnly bool
+		force     bool
+		jsonOut   bool
+	)
+	for _, a := range args {
+		switch a {
+		case "--check":
+			checkOnly = true
+		case "--force", "-f":
+			force = true
+		case "--json":
+			jsonOut = true
+		default:
+			return usageErr("unknown flag for update: " + a + " (use: --check, --force, --json)")
+		}
+	}
+	res, err := update.Run(context.Background(), update.Options{
+		CurrentVersion: version,
+		CheckOnly:      checkOnly,
+		Force:          force,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "update error:", err)
+		return agent.ExitNetwork
+	}
+	if jsonOut {
+		b, _ := json.Marshal(res)
+		fmt.Println(string(b))
+		return agent.ExitOK
+	}
+	switch {
+	case res.UpToDate && !res.Updated:
+		fmt.Printf("pulse v%s is already up to date\n", res.CurrentVersion)
+	case checkOnly:
+		fmt.Printf("update available: v%s -> v%s (run: pulse update)\n", res.CurrentVersion, res.LatestVersion)
+	default:
+		fmt.Printf("updated pulse v%s -> v%s (%s)\n", res.CurrentVersion, res.LatestVersion, res.BinaryPath)
+	}
+	return agent.ExitOK
+}
+
 func usageErr(msg string) int {
 	fmt.Fprintln(os.Stderr, "error:", msg)
 	return agent.ExitUsage
@@ -1776,6 +1822,7 @@ USAGE:
   pulse mcp                     Start zero-dep stdio MCP server for AI agents
   pulse history [-n 15]         Show recent cached requests
   pulse cache [dir|clear]       Manage local response cache
+  pulse update [--check]        Self-update pulse to the latest GitHub release
   pulse --help-agent            Ultra-compact cheatsheet for AI agents
 
 REQUEST FLAGS:

@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0.2-18181b?style=flat-square" alt="Release: v1.0.2" />
+  <img src="https://img.shields.io/badge/release-v1.0.3-18181b?style=flat-square" alt="Release: v1.0.3" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code-18181b?style=flat-square" alt="MCP ready" />
 </p>
@@ -125,6 +125,7 @@ pulse get --dom https://example.com/shop    # Get clean HTML structure for scrap
 pulse get https://api.example.com --diff @last   # See only what changed since last call
 pulse run                                   # Run your project's pulse.yaml API tests (1 line on pass!)
 pulse stats                                 # See total tokens saved
+pulse update                                # Self-update to the latest release
 ```
 
 ---

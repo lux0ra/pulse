@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.3 — 2026-12-27
+
+- **Built-in self-updater (`pulse update` / `pulse upgrade`):** checks GitHub Releases, verifies SHA-256 against `checksums.txt`, and atomically replaces the binary on macOS, Linux, and Windows (supports `--check` and `--force`).
+
 ## v1.0.2 — 2026-12-27
 
 - **Nested `--pick` projections:** `{...}` field projections now support nested dot/index paths such as `.[0:3].{id,name,company.name}` and `.{id,address.geo.lat,tags[0]}` in both CLI and MCP.
