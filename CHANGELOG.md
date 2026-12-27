@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.2 — 2026-12-27
+
+- **Nested `--pick` projections:** `{...}` field projections now support nested dot/index paths such as `.[0:3].{id,name,company.name}` and `.{id,address.geo.lat,tags[0]}` in both CLI and MCP.
+
 ## v1.0.1 — 2026-12-27
 
 - **MCP parity upgrades (`pulse_request` & `pulse_inspect`):** exposed `trace` (proto, IP, TLS cert, redirect chain, timings), `headers_mode` (`signal|all|none`), `output_file` (streaming download to file), `form` (multipart fields & `@file` uploads), `follow_redirects`, `retries`, and `insecure` directly in the MCP tool schemas while keeping `tools/list` compact.
