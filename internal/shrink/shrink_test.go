@@ -63,6 +63,17 @@ func TestPickExpressions(t *testing.T) {
 	if string(b2) != "[1,2,3]" {
 		t.Fatalf("expected [1,2,3], got %s", b2)
 	}
+
+	// Nested paths inside projection: .[0:2].{id,name,company.name}
+	nested := `[{"id":1,"name":"Leanne","company":{"name":"Romaguera-Crona"}},{"id":2,"name":"Ervin","company":{"name":"Deckow-Crist"}}]`
+	v3, err := Pick(strings.NewReader(nested), ".[0:2].{id,name,company.name}")
+	if err != nil {
+		t.Fatalf("Pick nested projection failed: %v", err)
+	}
+	tbl := FormatPickedCompact(v3)
+	if !strings.Contains(tbl, "company.name") || !strings.Contains(tbl, "Romaguera-Crona") || !strings.Contains(tbl, "Deckow-Crist") {
+		t.Fatalf("expected nested company.name in table output, got:\n%s", tbl)
+	}
 }
 
 func TestHTMLToMarkdownStripsNoise(t *testing.T) {

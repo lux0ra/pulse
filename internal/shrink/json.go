@@ -719,24 +719,12 @@ func applySegments(cur any, segs []pathSeg) (any, error) {
 	case "project":
 		switch v := cur.(type) {
 		case map[string]any:
-			proj := make(map[string]any, len(seg.fields))
-			for _, f := range seg.fields {
-				if val, ok := v[f]; ok {
-					proj[f] = val
-				}
-			}
-			return applySegments(proj, rest)
+			return applySegments(projectObject(v, seg.fields), rest)
 		case []any:
 			out := make([]any, 0, len(v))
 			for _, elem := range v {
 				if m, ok := elem.(map[string]any); ok {
-					proj := make(map[string]any, len(seg.fields))
-					for _, f := range seg.fields {
-						if val, ok := m[f]; ok {
-							proj[f] = val
-						}
-					}
-					out = append(out, proj)
+					out = append(out, projectObject(m, seg.fields))
 				}
 			}
 			return applySegments(out, rest)
@@ -745,6 +733,22 @@ func applySegments(cur any, segs []pathSeg) (any, error) {
 		}
 	}
 	return cur, nil
+}
+
+func projectObject(m map[string]any, fields []string) map[string]any {
+	proj := make(map[string]any, len(fields))
+	for _, f := range fields {
+		if val, ok := m[f]; ok {
+			proj[f] = val
+			continue
+		}
+		if strings.ContainsAny(f, ".[") {
+			if val, err := EvalPath(m, f); err == nil {
+				proj[f] = val
+			}
+		}
+	}
+	return proj
 }
 
 func humanBytes(n int64) string {
