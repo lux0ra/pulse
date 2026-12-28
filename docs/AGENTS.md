@@ -8,17 +8,33 @@ Pulse is designed from the ground up to be operated by AI coding agents via eith
 
 Running `pulse mcp` starts a zero-dependency stdio JSON-RPC 2.0 server that keeps a single pooled HTTP/2 client and disk cache alive for the entire session.
 
-### One-Command Setup
+### One-Command Setup (7 AI Clients)
 
 ```bash
-pulse mcp status                 # check status across Antigravity, Codex, Claude Code
+pulse mcp status                 # check status across all 7 AI clients
 pulse mcp install antigravity    # writes ~/.gemini/config/mcp_config.json
 pulse mcp install codex          # updates ~/.codex/config.toml (preserves comments)
 pulse mcp install claude         # updates ~/.claude.json (preserves existing servers)
+pulse mcp install cursor         # updates ~/.cursor/mcp.json
+pulse mcp install vscode         # updates VS Code User mcp.json ("servers", type: stdio)
+pulse mcp install windsurf       # updates ~/.codeium/windsurf/mcp_config.json
+pulse mcp install opencode       # updates ~/.config/opencode/opencode.json ("mcp", type: local)
+pulse mcp install all            # configures all supported clients at once
 pulse mcp uninstall <client>     # removes only the "pulse" entry
 ```
 
-You can also manage all three clients visually inside the TUI via the **`MCP`** tab (`4` / `F4` / `Ctrl+G`).
+You can also manage all 7 clients visually inside the TUI via the **`MCP`** tab (`4` / `F4` / `Ctrl+G`, with full mouse support).
+
+### Curl-to-Pulse Interception Hook (`pulse hook`)
+
+Instructions in `CLAUDE.md` / `AGENTS.md` can occasionally be forgotten during long sessions. Installing the lightweight hook enforces `pulse` automatically whenever an agent runs an API `curl` command (while still allowing `curl ... | sh` installers, `-o`/`-O` file downloads, `--version`, or explicit `# pulse:allow-curl` comments):
+
+```bash
+pulse hook install claude        # installs PreToolUse Bash hook in ~/.claude/settings.json
+pulse hook install cursor        # installs beforeShellExecution hook in ~/.cursor/hooks.json
+pulse hook status                # check installed hooks
+pulse hook uninstall claude      # cleanly remove only the Pulse hook
+```
 
 ### Manual Config Snippets
 

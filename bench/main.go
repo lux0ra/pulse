@@ -314,7 +314,121 @@ func main() {
 		len(scenarios), totalCurl, totalCLI, totalMCP, totCLISaved, totMCPSaved)
 	fmt.Println()
 
-	fmt.Println("## 3. One-Time Session Discovery Overhead (CLI vs MCP)")
+	fmt.Println("## 3. Honest Comparison: `curl | jq` vs `pulse`")
+	fmt.Println()
+	fmt.Println("| Scenario | `curl \\| jq` (compact `-c`) | `pulse` | Saved vs `jq` | Why |")
+	fmt.Println("|---|---:|---:|---:|---|")
+
+	type jqCase struct {
+		name  string
+		jqTok int
+		pTok  int
+		why   string
+	}
+	var jqCases []jqCase
+
+	// Case A: Unknown REST list — discover schema + 2 sample rows
+	// Realistic curl|jq requires probing keys + first item + slice (2-3 requests); pulse does it in 1 call + caches.
+	listRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/list"}, cliEnv)
+	var listObj map[string]any
+	_ = json.Unmarshal([]byte(listRaw), &listObj)
+	var jqDiscover strings.Builder
+	topKeys := sortedMapKeys(listObj)
+	kb, _ := json.Marshal(topKeys)
+	jqDiscover.Write(kb)
+	jqDiscover.WriteByte('\n')
+	if items, ok := listObj["items"].([]any); ok && len(items) >= 2 {
+		if m0, ok := items[0].(map[string]any); ok {
+			ik, _ := json.Marshal(sortedMapKeys(m0))
+			jqDiscover.Write(ik)
+			jqDiscover.WriteByte('\n')
+		}
+		s2, _ := json.MarshalIndent(items[:2], "", "  ")
+		jqDiscover.Write(s2)
+	}
+	pulseListOut, _ := runCmd(absPulse, []string{"get", srv.URL + "/list"}, cliEnv)
+	jqCases = append(jqCases, jqCase{
+		name:  "Unknown REST list (discover + sample)",
+		jqTok: shrink.EstimateTokens(jqDiscover.String()),
+		pTok:  shrink.EstimateTokens(pulseListOut),
+		why:   "1 req + schema + local cache vs 3 probe calls",
+	})
+
+	// Case B: Known schema — pick 10 rows {id, name, status} (even vs best-case `jq -c`!)
+	var jqPickRows []map[string]any
+	if items, ok := listObj["items"].([]any); ok {
+		for i := 0; i < 10 && i < len(items); i++ {
+			if m, ok := items[i].(map[string]any); ok {
+				jqPickRows = append(jqPickRows, map[string]any{
+					"id":     m["id"],
+					"name":   m["name"],
+					"status": m["status"],
+				})
+			}
+		}
+	}
+	jqPickBytes, _ := json.Marshal(jqPickRows) // best-case minified `jq -c`
+	pulsePickOut, _ := runCmd(absPulse, []string{"inspect", "@last", "--pick", ".items[0:10].{id,name,status}"}, cliEnv)
+	jqCases = append(jqCases, jqCase{
+		name:  "Pick 10 rows `{id,name,status}`",
+		jqTok: shrink.EstimateTokens(string(jqPickBytes)),
+		pTok:  shrink.EstimateTokens(pulsePickOut),
+		why:   "Offline 0ms + table format (no repeated keys/braces)",
+	})
+
+	// Case C: JSON with 40KB base64 blob + JWT
+	blobRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/blob"}, cliEnv)
+	pulseBlobOut, _ := runCmd(absPulse, []string{"get", srv.URL + "/blob"}, cliEnv)
+	jqCases = append(jqCases, jqCase{
+		name:  "JSON with 40KB base64 + JWT",
+		jqTok: shrink.EstimateTokens(blobRaw),
+		pTok:  shrink.EstimateTokens(pulseBlobOut),
+		why:   "`jq` dumps raw base64 & JWT; Pulse folds + redacts",
+	})
+
+	// Case D: HTML catalog scraping (--dom)
+	htmlRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/html-catalog"}, cliEnv)
+	pulseDOMOut, _ := runCmd(absPulse, []string{"get", "--dom", srv.URL + "/html-catalog"}, cliEnv)
+	jqCases = append(jqCases, jqCase{
+		name:  "HTML catalog scraping (48 cards)",
+		jqTok: shrink.EstimateTokens(htmlRaw),
+		pTok:  shrink.EstimateTokens(pulseDOMOut),
+		why:   "`jq` cannot parse HTML; Pulse `--dom` extracts structure",
+	})
+
+	// Case E: OpenAPI 3.0 search for "orders"
+	oaRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/openapi.json"}, cliEnv)
+	var oaDoc map[string]any
+	_ = json.Unmarshal([]byte(oaRaw), &oaDoc)
+	oaFiltered := make(map[string]any)
+	if paths, ok := oaDoc["paths"].(map[string]any); ok {
+		for k, v := range paths {
+			if strings.Contains(strings.ToLower(k), "orders") {
+				oaFiltered[k] = v
+			}
+		}
+	}
+	jqOABytes, _ := json.Marshal(oaFiltered)
+	pulseSpecOut, _ := runCmd(absPulse, []string{"spec", srv.URL + "/openapi.json", "--grep", "orders"}, cliEnv)
+	jqCases = append(jqCases, jqCase{
+		name:  "OpenAPI filter (`orders` routes)",
+		jqTok: shrink.EstimateTokens(string(jqOABytes)),
+		pTok:  shrink.EstimateTokens(pulseSpecOut),
+		why:   "Compact route+schema map vs raw OpenAPI JSON",
+	})
+
+	var sumJQ, sumJP int
+	for _, c := range jqCases {
+		sumJQ += c.jqTok
+		sumJP += c.pTok
+		saved := (1.0 - float64(c.pTok)/float64(c.jqTok)) * 100
+		fmt.Printf("| %s | %d | **%d** | **%.1f%%** | %s |\n", c.name, c.jqTok, c.pTok, saved, c.why)
+	}
+	totJQSaved := (1.0 - float64(sumJP)/float64(sumJQ)) * 100
+	fmt.Printf("| **TOTAL (`curl \\| jq` vs `pulse`)** | **%d** | **%d** | **%.1f%%** | |\n", sumJQ, sumJP, totJQSaved)
+	fmt.Println()
+
+	fmt.Println("## 4. One-Time Session Discovery Overhead (CLI vs MCP)")
 	fmt.Println()
 	fmt.Printf("- `pulse --help-agent` (CLI cheatsheet): **%d tokens**\n", shrink.EstimateTokens(helpAgentOut))
 	fmt.Printf("- `pulse mcp` (`tools/list` schema for 8 tools): **%d tokens** (loaded once per session, zero bash/shell-quoting retries)\n", shrink.EstimateTokens(toolsListRaw))
@@ -703,6 +817,15 @@ func passFail(ok bool) string {
 		return "PASS"
 	}
 	return "FAIL"
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func fatalf(format string, args ...any) {

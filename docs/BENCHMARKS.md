@@ -19,41 +19,52 @@ make bench
 
 ---
 
-## 2. Reference Results (`darwin/arm64`, Go 1.27, v1.0.0)
+## 2. Reference Results (`darwin/arm64`, Go 1.27, v1.3.0)
 
 ### Footprint & Speed
 
 | Metric | Pulse | `curl` (macOS system) | Target |
 |---|---:|---:|---:|
-| Binary Size | **8.85 MB** (`no_tui`: 7.54 MB) | 650 KB *(+ OS shared libs)* | ≤ 15 MB |
-| Startup (median, 25 runs) | **4.95 ms** | 4.99 ms | ≤ 20 ms |
-| Peak RSS (regular JSON) | **10.84 MB** | ~8–12 MB on HTTPS | ≤ 20 MB |
-| Peak RSS (64 MB streaming JSON) | **18.03 MB** | — | ≤ 35 MB |
+| Binary Size | **9.64 MB** (`no_tui`: 8.20 MB) | 650 KB *(+ OS shared libs)* | ≤ 15 MB |
+| Startup (median, 25 runs) | **4.26 ms** | 4.90 ms | ≤ 20 ms |
+| Peak RSS (regular JSON) | **11.36 MB** | ~8–12 MB on HTTPS | ≤ 20 MB |
+| Peak RSS (64 MB streaming JSON) | **18.22 MB** | — | ≤ 35 MB |
 
-### Token Comparison Across 14 Scenarios
+### Token Comparison Across 14 Scenarios (`curl` vs `pulse`)
 
 | Scenario | `curl` tok | `pulse` CLI | `pulse` MCP | CLI Saved | MCP Saved |
 |---|---:|---:|---:|---:|---:|
-| 1. REST list (100 objects, ~35 KB JSON) | 8,904 | **294** | **294** | **96.7%** | **96.7%** |
-| 2. Repeat `GET /list` (schema dedup) | 8,904 | **249** | **248** | **97.2%** | **97.2%** |
-| 3. Offline `--pick` 10 rows (table format) | 8,904 | **130** | **130** | **98.5%** | **98.5%** |
-| 4. JSON with 40 KB base64 blob + JWT | 14,139 | **114** | **114** | **99.2%** | **99.2%** |
-| 5. 500 JSON error + 40-frame stack trace | 1,100 | **235** | **235** | **78.6%** | **78.6%** |
-| 6. HTML 500 error page (~20 KB) | 6,324 | **62** | **62** | **99.0%** | **99.0%** |
-| 7. HTML docs page (~35 KB) | 6,752 | **81** | **81** | **98.8%** | **98.8%** |
-| 8. HTML catalog scraping (`--dom`, 48 cards, bare `curl -s`) | 12,830 | **222** | **222** | **98.3%** | **98.3%** |
-| 9. SSE LLM stream (22 chunks) | 812 | **90** | **90** | **88.9%** | **88.9%** |
-| 10. Iterative bugfix (`--diff @last`) | 1,326 | **85** | **85** | **93.6%** | **93.6%** |
-| 11. Multi-endpoint check (4 URLs batch) | 28,365 | **180** | **143** | **99.4%** | **99.5%** |
-| 12. Auto-pagination (3 pages) | 2,991 | **252** | **251** | **91.6%** | **91.6%** |
-| 13. OpenAPI 3.0 spec discovery (30 routes) | 6,598 | **149** | **149** | **97.7%** | **97.7%** |
-| 14. 5-step API test suite (all pass) | 31,293 | **8** | **7** | **100.0%** | **100.0%** |
-| **TOTAL** | **139,242** | **2,151** | **2,111** | **98.5%** | **98.5%** |
+| 1. REST list (100 objects, ~35 KB JSON) | 8,904 | **303** | **303** | **96.6%** | **96.6%** |
+| 2. Repeat `GET /list` (schema dedup) | 8,904 | **258** | **257** | **97.1%** | **97.1%** |
+| 3. Offline `--pick` 10 rows (table format) | 8,904 | **138** | **138** | **98.5%** | **98.5%** |
+| 4. JSON with 40 KB base64 blob + JWT | 14,139 | **123** | **123** | **99.1%** | **99.1%** |
+| 5. 500 JSON error + 40-frame stack trace | 1,100 | **206** | **206** | **81.3%** | **81.3%** |
+| 6. HTML 500 error page (~20 KB) | 6,324 | **70** | **70** | **98.9%** | **98.9%** |
+| 7. HTML docs page (~35 KB) | 6,752 | **89** | **89** | **98.7%** | **98.7%** |
+| 8. HTML catalog scraping (`--dom`, 48 cards, bare `curl -s`) | 12,830 | **231** | **231** | **98.2%** | **98.2%** |
+| 9. SSE LLM stream (22 chunks) | 812 | **98** | **98** | **87.9%** | **87.9%** |
+| 10. Iterative bugfix (`--diff @last`) | 1,326 | **111** | **110** | **91.6%** | **91.7%** |
+| 11. Multi-endpoint check (4 URLs batch) | 28,365 | **187** | **151** | **99.3%** | **99.5%** |
+| 12. Auto-pagination (3 pages) | 2,991 | **279** | **278** | **90.7%** | **90.7%** |
+| 13. OpenAPI 3.0 spec discovery (30 routes) | 6,598 | **167** | **167** | **97.5%** | **97.5%** |
+| 14. 5-step API test suite (all pass) | 31,293 | **8** | **8** | **100.0%** | **100.0%** |
+| **TOTAL** | **139,242** | **2,268** | **2,229** | **98.4%** | **98.4%** |
+
+### Honest Comparison: `curl | jq -c` vs `pulse`
+
+| Scenario | `curl \| jq -c` | `pulse` | Saved vs `jq` | Why |
+|---|---:|---:|---:|---|
+| Unknown REST list (discover + sample) | 242 *(3 calls)* | **258** *(1 call)* | −6.6% | 1 req + schema + local cache vs 3 probe calls |
+| Pick 10 rows `{id,name,status}` | 173 | **138** | **20.2%** | Offline 0 ms + table format (no repeated keys/braces) |
+| JSON with 40 KB base64 + JWT | 13,989 | **115** | **99.2%** | `jq` dumps raw base64 & JWT; Pulse folds + redacts |
+| HTML catalog scraping (48 cards) | 12,830 | **231** | **98.2%** | `jq` cannot parse HTML; Pulse `--dom` extracts structure |
+| OpenAPI filter (`orders` routes) | 316 | **167** | **47.2%** | Compact route+schema map vs raw OpenAPI JSON |
+| **TOTAL (`curl \| jq` vs `pulse`)** | **27,550** | **909** | **96.7%** | |
 
 ### CLI vs MCP Session Overhead
 
-- **CLI (`pulse --help-agent`):** **409 tokens** one-time cheatsheet; optimal for 1–2 ad-hoc shell calls.
-- **MCP (`tools/list` for 8 tools):** **1,448 tokens** loaded once per session; optimal for multi-step sessions (5+ requests) because it eliminates process spawn overhead, keeps HTTP/2 + TLS connections pooled, and avoids shell quoting errors.
+- **CLI (`pulse --help-agent`):** **448 tokens** one-time cheatsheet; optimal for 1–2 ad-hoc shell calls.
+- **MCP (`tools/list` for 8 tools):** **1,640 tokens** loaded once per session; optimal for multi-step sessions (5+ requests) because it eliminates process spawn overhead, keeps HTTP/2 + TLS connections pooled, and avoids shell quoting errors.
 
 ---
 

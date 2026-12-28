@@ -27,11 +27,11 @@ func TestMCPInstallUninstallAntigravityCodexClaudeCode(t *testing.T) {
 	}
 
 	targets := DetectClients(home, "")
-	if len(targets) != 3 {
-		t.Fatalf("expected 3 targets (antigravity, codex, claude), got %d", len(targets))
+	if len(targets) != 7 {
+		t.Fatalf("expected 7 targets (antigravity, codex, claude, cursor, vscode, windsurf, opencode), got %d", len(targets))
 	}
 
-	// Install into all 3 clients.
+	// Install into all 7 clients.
 	for _, c := range targets {
 		if c.Installed {
 			t.Fatalf("expected %s not installed initially", c.ID)
@@ -41,11 +41,23 @@ func TestMCPInstallUninstallAntigravityCodexClaudeCode(t *testing.T) {
 		}
 	}
 
-	// Re-detect: all 3 must show Installed == true with exact binary path.
+	// Re-detect: all 7 must show Installed == true with exact binary path.
 	after := DetectClients(home, "")
 	for _, c := range after {
 		if !c.Installed || c.InstalledCmd != "/usr/local/bin/pulse" {
 			t.Fatalf("expected %s installed with /usr/local/bin/pulse, got %+v", c.ID, c)
+		}
+		if c.ID == "vscode" {
+			raw, _ := os.ReadFile(c.ConfigPath)
+			if !strings.Contains(string(raw), `"servers"`) || !strings.Contains(string(raw), `"stdio"`) {
+				t.Fatalf("unexpected VS Code config: %s", raw)
+			}
+		}
+		if c.ID == "opencode" {
+			raw, _ := os.ReadFile(c.ConfigPath)
+			if !strings.Contains(string(raw), `"mcp"`) || !strings.Contains(string(raw), `"local"`) {
+				t.Fatalf("unexpected OpenCode config: %s", raw)
+			}
 		}
 	}
 

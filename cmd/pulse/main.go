@@ -20,6 +20,8 @@ import (
 	"github.com/lux0ra/pulse/internal/collection"
 	"github.com/lux0ra/pulse/internal/curl"
 	"github.com/lux0ra/pulse/internal/graphql"
+	"github.com/lux0ra/pulse/internal/har"
+	"github.com/lux0ra/pulse/internal/hook"
 	httpclient "github.com/lux0ra/pulse/internal/http"
 	"github.com/lux0ra/pulse/internal/load"
 	"github.com/lux0ra/pulse/internal/mcp"
@@ -34,7 +36,7 @@ import (
 )
 
 var (
-	version = "1.2.3"
+	version = "1.3.0"
 	commit  = "local"
 )
 
@@ -74,6 +76,8 @@ func run(args []string) int {
 		return agent.ExitOK
 	case "mcp":
 		return cmdMCP(args[1:])
+	case "hook", "hooks":
+		return cmdHook(args[1:])
 	case "get", "post", "put", "patch", "delete", "head", "options", "req":
 		method := strings.ToUpper(cmd)
 		if cmd == "req" {
@@ -96,6 +100,10 @@ func run(args []string) int {
 		return cmdFromCurl(args[1:])
 	case "import-postman", "from-postman":
 		return cmdImportPostman(args[1:])
+	case "import-har", "from-har":
+		return cmdImportHAR(args[1:])
+	case "completion", "completions":
+		return cmdCompletion(args[1:])
 	case "ws", "websocket":
 		return cmdWS(args[1:])
 	case "batch":
@@ -137,7 +145,7 @@ func cmdMCP(args []string) int {
 			return agent.ExitOK
 		case "install":
 			if len(args) < 2 {
-				return usageErr("usage: pulse mcp install <antigravity|codex|claude|all>")
+				return usageErr("usage: pulse mcp install <antigravity|codex|claude|cursor|vscode|windsurf|opencode|all>")
 			}
 			want := strings.ToLower(args[1])
 			matched := false
@@ -152,12 +160,12 @@ func cmdMCP(args []string) int {
 				}
 			}
 			if !matched {
-				return usageErr("unknown MCP client " + want + " (use: antigravity, codex, claude, all)")
+				return usageErr("unknown MCP client " + want + " (use: antigravity, codex, claude, cursor, vscode, windsurf, opencode, all)")
 			}
 			return agent.ExitOK
 		case "uninstall", "remove":
 			if len(args) < 2 {
-				return usageErr("usage: pulse mcp uninstall <antigravity|codex|claude|all>")
+				return usageErr("usage: pulse mcp uninstall <antigravity|codex|claude|cursor|vscode|windsurf|opencode|all>")
 			}
 			want := strings.ToLower(args[1])
 			matched := false
@@ -172,7 +180,7 @@ func cmdMCP(args []string) int {
 				}
 			}
 			if !matched {
-				return usageErr("unknown MCP client " + want + " (use: antigravity, codex, claude, all)")
+				return usageErr("unknown MCP client " + want + " (use: antigravity, codex, claude, cursor, vscode, windsurf, opencode, all)")
 			}
 			return agent.ExitOK
 		case "config", "snippet":
@@ -972,6 +980,11 @@ func cmdInspect(args []string) int {
 
 func cmdSpec(args []string) int {
 	args = expandEqFlags(args)
+	genMode := false
+	if len(args) > 0 && strings.EqualFold(args[0], "gen") {
+		genMode = true
+		args = args[1:]
+	}
 	var (
 		source    string
 		grep      string
@@ -1002,10 +1015,10 @@ func cmdSpec(args []string) int {
 				return usageErr("missing value for --endpoint")
 			}
 			endpoint = v
-		case a == "--init-yaml":
+		case a == "--init-yaml" || a == "-o" || a == "--output":
 			v, ok := nextVal()
 			if !ok {
-				return usageErr("missing value for --init-yaml")
+				return usageErr("missing value for " + a)
 			}
 			initYAML = v
 		case a == "--max-tokens":
@@ -1030,7 +1043,41 @@ func cmdSpec(args []string) int {
 		}
 	}
 	if source == "" {
-		return usageErr("usage: pulse spec <openapi.json|yaml|url> [--grep text] [--endpoint 'POST /path'] [--init-yaml out.pulse.yaml]")
+		if genMode {
+			return usageErr("usage: pulse spec gen <openapi.json|yaml|url> [-o pulse.yaml] [--grep text]")
+		}
+		return usageErr("usage: pulse spec <openapi.json|yaml|url> [--grep text] [--endpoint 'POST /path'] | pulse spec gen <spec> [-o pulse.yaml]")
+	}
+	if genMode || initYAML != "" {
+		raw, err := spec.LoadRaw(context.Background(), source)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, security.StripANSI(err.Error()))
+			return agent.ExitUsage
+		}
+		col, err := spec.GenerateCollection(raw, grep, endpoint)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, security.StripANSI(err.Error()))
+			return agent.ExitUsage
+		}
+		y, err := spec.MarshalCollectionYAML(col)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		outPath := initYAML
+		if outPath == "" {
+			outPath = "pulse.yaml"
+		}
+		if outPath == "-" {
+			fmt.Print(string(y))
+			return agent.ExitOK
+		}
+		if err := os.WriteFile(outPath, y, 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("generated %s (%d requests, base=%s)\n", outPath, len(col.Requests), col.BaseURL)
+		return agent.ExitOK
 	}
 	doc, err := spec.Load(context.Background(), source)
 	if err != nil {
@@ -1038,19 +1085,6 @@ func cmdSpec(args []string) int {
 		return agent.ExitUsage
 	}
 	eps := doc.Filter(grep, endpoint)
-	if initYAML != "" {
-		y, err := doc.ToCollection(eps)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		if err := os.WriteFile(initYAML, []byte(y), 0o644); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		fmt.Printf("generated %s (%d requests)\n", initYAML, len(eps))
-		return agent.ExitOK
-	}
 	if jsonOut {
 		b, _ := json.Marshal(eps)
 		fmt.Println(string(b))
@@ -1557,6 +1591,7 @@ func cmdRun(args []string) int {
 		target    string
 		envName   string
 		onlyStep  string
+		junitPath string
 		failFast  bool
 		verbose   bool
 		jsonOut   bool
@@ -1580,12 +1615,18 @@ func cmdRun(args []string) int {
 				return usageErr("missing value for --env")
 			}
 			envName = v
-		case a == "--only":
+		case a == "--only" || a == "--step":
 			v, ok := nextVal()
 			if !ok {
-				return usageErr("missing value for --only")
+				return usageErr("missing value for " + a)
 			}
 			onlyStep = v
+		case a == "--junit":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --junit")
+			}
+			junitPath = v
 		case a == "--fail-fast":
 			failFast = true
 		case a == "--verbose" || a == "-v":
@@ -1649,7 +1690,7 @@ func cmdRun(args []string) int {
 	st, _ := store.Open("")
 	client := httpclient.NewClient()
 	anyFailed := false
-	var jsonReports []*collection.RunReport
+	var allReports []*collection.RunReport
 	for _, f := range files {
 		col, err := collection.Load(f)
 		if err != nil {
@@ -1667,9 +1708,8 @@ func cmdRun(args []string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return agent.ExitNetwork
 		}
-		if jsonOut && len(files) > 1 {
-			jsonReports = append(jsonReports, rep)
-		} else {
+		allReports = append(allReports, rep)
+		if !(jsonOut && len(files) > 1) {
 			repOut := agent.FormatRunReport(rep, verbose, agent.FormatOptions{
 				MaxTokens: maxTokens,
 				JSONOut:   jsonOut,
@@ -1690,8 +1730,14 @@ func cmdRun(args []string) int {
 			}
 		}
 	}
+	if junitPath != "" {
+		if err := collection.WriteJUnit(junitPath, allReports); err != nil {
+			fmt.Fprintf(os.Stderr, "junit write failed: %v\n", err)
+			return 1
+		}
+	}
 	if jsonOut && len(files) > 1 {
-		b, _ := json.Marshal(jsonReports)
+		b, _ := json.Marshal(allReports)
 		fmt.Println(string(b))
 	}
 	if anyFailed {
@@ -2212,6 +2258,179 @@ func cmdWS(args []string) int {
 	return agent.ExitOK
 }
 
+func cmdHook(args []string) int {
+	if len(args) == 0 {
+		return usageErr("usage: pulse hook <status|install|uninstall|check> [claude|cursor|all]")
+	}
+	sub := strings.ToLower(args[0])
+	switch sub {
+	case "check":
+		raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 1024*1024))
+		res := hook.CheckPayload(raw)
+		if !res.Blocked {
+			return agent.ExitOK
+		}
+		if res.ClientKind == "cursor" {
+			fmt.Println(hook.FormatCursorDeny(res))
+		} else {
+			fmt.Fprintln(os.Stderr, res.Message)
+		}
+		return 2
+
+	case "status":
+		targets := hook.DetectTargets("")
+		for _, t := range targets {
+			state := "not configured"
+			if t.Installed {
+				state = "installed (" + t.Command + ")"
+			}
+			fmt.Printf("  %-10s %-14s %s  [%s]\n", t.ID, t.Name, state, t.ConfigPath)
+		}
+		return agent.ExitOK
+
+	case "install":
+		if len(args) < 2 {
+			return usageErr("usage: pulse hook install <claude|cursor|all>")
+		}
+		want := strings.ToLower(args[1])
+		binPath := mcp.PulseBinaryPath()
+		targets := hook.DetectTargets("")
+		matched := false
+		for _, t := range targets {
+			if want == "all" || t.ID == want {
+				matched = true
+				if err := hook.Install(t, binPath); err != nil {
+					fmt.Fprintf(os.Stderr, "hook install %s failed: %v\n", t.ID, err)
+					return 1
+				}
+				fmt.Printf("installed curl->pulse hook in %s (%s)\n", t.Name, t.ConfigPath)
+			}
+		}
+		if !matched {
+			return usageErr("unknown hook target " + want + " (use: claude, cursor, all)")
+		}
+		return agent.ExitOK
+
+	case "uninstall", "remove":
+		if len(args) < 2 {
+			return usageErr("usage: pulse hook uninstall <claude|cursor|all>")
+		}
+		want := strings.ToLower(args[1])
+		targets := hook.DetectTargets("")
+		matched := false
+		for _, t := range targets {
+			if want == "all" || t.ID == want {
+				matched = true
+				if err := hook.Uninstall(t); err != nil {
+					fmt.Fprintf(os.Stderr, "hook uninstall %s failed: %v\n", t.ID, err)
+					return 1
+				}
+				fmt.Printf("removed curl->pulse hook from %s (%s)\n", t.Name, t.ConfigPath)
+			}
+		}
+		if !matched {
+			return usageErr("unknown hook target " + want + " (use: claude, cursor, all)")
+		}
+		return agent.ExitOK
+
+	default:
+		return usageErr("unknown hook subcommand: " + args[0] + " (use: status, install, uninstall, check)")
+	}
+}
+
+func cmdImportHAR(args []string) int {
+	args = expandEqFlags(args)
+	var (
+		harPath    string
+		outPath    string
+		includeAll bool
+		hostFilter string
+		name       string
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		nextVal := func() (string, bool) {
+			if i+1 < len(args) {
+				i++
+				return args[i], true
+			}
+			return "", false
+		}
+		switch {
+		case a == "-o" || a == "--output":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			outPath = v
+		case a == "--all":
+			includeAll = true
+		case a == "--host":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --host")
+			}
+			hostFilter = v
+		case a == "--name":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --name")
+			}
+			name = v
+		case strings.HasPrefix(a, "-"):
+			return usageErr("unknown flag for import-har: " + a)
+		default:
+			if harPath != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
+			harPath = a
+		}
+	}
+	if harPath == "" {
+		return usageErr("usage: pulse import-har <session.har> [-o pulse.yaml] [--host api.example.com] [--all]")
+	}
+	res, err := har.ImportFile(harPath, har.Options{
+		IncludeAll: includeAll,
+		HostFilter: hostFilter,
+		Name:       name,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return agent.ExitUsage
+	}
+	y, err := har.MarshalYAML(res.Collection)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if outPath == "" || outPath == "-" {
+		fmt.Print(string(y))
+		return agent.ExitOK
+	}
+	if err := os.WriteFile(outPath, y, 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("imported %d requests (%d filtered) -> %s", res.Imported, res.Skipped, outPath)
+	if len(res.RedactedVars) > 0 {
+		fmt.Printf(" (masked secrets: %s)", strings.Join(res.RedactedVars, ", "))
+	}
+	fmt.Println()
+	return agent.ExitOK
+}
+
+func cmdCompletion(args []string) int {
+	if len(args) != 1 {
+		return usageErr("usage: pulse completion <zsh|bash|fish>")
+	}
+	script, err := completionScript(args[0])
+	if err != nil {
+		return usageErr(err.Error())
+	}
+	fmt.Print(script)
+	return agent.ExitOK
+}
+
 func cmdUpdate(args []string) int {
 	var (
 		checkOnly bool
@@ -2276,14 +2495,17 @@ USAGE:
   pulse <method> <url> [flags]  Send HTTP request (get|post|put|patch|delete|head|options)
   pulse inspect [ref] [flags]   Inspect cached response offline (@last, @prev, r_xxxxxx)
   pulse diff [refA] [refB]      Semantic diff between two cached responses
-  pulse run [file|dir] [flags]  Run YAML API test collection (1 line on pass)
-  pulse spec <file|url> [flags] Compact OpenAPI/Swagger endpoint & schema map
+  pulse run [file|dir] [flags]  Run YAML API test collection (--junit xml)
+  pulse spec <file|url> [flags] Compact OpenAPI map | pulse spec gen <spec>
   pulse gql <url> [query]       Send GraphQL query or compact --introspect
   pulse ws <ws://url> [-m msg]  Send/receive WebSocket frames (RFC 6455)
   pulse load <url> [-n 50 -c 5] Fast concurrent latency & RPS check
   pulse from-curl "curl ..."    Convert/run curl command (--yaml, --run)
   pulse import-postman <file>   Convert Postman v2.x JSON collection to YAML
-  pulse mcp                     Start zero-dep stdio MCP server for AI agents
+  pulse import-har <file.har>   Convert browser DevTools HAR to clean YAML
+  pulse mcp [status|install]    Stdio MCP server & setup (7 AI clients)
+  pulse hook [install|status]   Redirect agent curl calls to pulse (claude|cursor)
+  pulse completion <zsh|bash|fish> Generate shell completion script
   pulse history [-n 15]         Show recent cached requests
   pulse cache [dir|clear]       Manage local response cache
   pulse update [--check]        Self-update pulse to the latest GitHub release

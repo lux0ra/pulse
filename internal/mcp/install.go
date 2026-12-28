@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -16,7 +17,8 @@ type ClientTarget struct {
 	Name         string
 	ConfigPath   string
 	Format       string // "json" or "toml"
-	RootKey      string // "mcpServers" for JSON, "mcp_servers" for TOML
+	RootKey      string // "mcpServers", "servers", "mcp", or "mcp_servers"
+	EntryStyle   string // "", "vscode", "opencode"
 	FileExists   bool
 	Installed    bool
 	InstalledCmd string
@@ -34,8 +36,8 @@ func PulseBinaryPath() string {
 	return exe
 }
 
-// DetectClients returns Antigravity, Codex, and Claude Code MCP targets with live installation status.
-func DetectClients(homeDir, _ string) []ClientTarget {
+// DetectClients returns all supported AI agent MCP targets with live installation status.
+func DetectClients(homeDir, configDir string) []ClientTarget {
 	if homeDir == "" {
 		h, err := os.UserHomeDir()
 		if err != nil || h == "" {
@@ -43,6 +45,7 @@ func DetectClients(homeDir, _ string) []ClientTarget {
 		}
 		homeDir = h
 	}
+	vscodePath := vscodeMCPConfigPath(homeDir, configDir)
 
 	targets := []ClientTarget{
 		{
@@ -66,12 +69,64 @@ func DetectClients(homeDir, _ string) []ClientTarget {
 			Format:     "json",
 			RootKey:    "mcpServers",
 		},
+		{
+			ID:         "cursor",
+			Name:       "Cursor",
+			ConfigPath: filepath.Join(homeDir, ".cursor", "mcp.json"),
+			Format:     "json",
+			RootKey:    "mcpServers",
+		},
+		{
+			ID:         "vscode",
+			Name:       "VS Code (Copilot)",
+			ConfigPath: vscodePath,
+			Format:     "json",
+			RootKey:    "servers",
+			EntryStyle: "vscode",
+		},
+		{
+			ID:         "windsurf",
+			Name:       "Windsurf",
+			ConfigPath: filepath.Join(homeDir, ".codeium", "windsurf", "mcp_config.json"),
+			Format:     "json",
+			RootKey:    "mcpServers",
+		},
+		{
+			ID:         "opencode",
+			Name:       "OpenCode",
+			ConfigPath: filepath.Join(homeDir, ".config", "opencode", "opencode.json"),
+			Format:     "json",
+			RootKey:    "mcp",
+			EntryStyle: "opencode",
+		},
 	}
 
 	for i := range targets {
 		inspectClient(&targets[i])
 	}
 	return targets
+}
+
+func vscodeMCPConfigPath(homeDir, configDir string) string {
+	if configDir != "" {
+		return filepath.Join(configDir, "Code", "User", "mcp.json")
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(homeDir, "Library", "Application Support", "Code", "User", "mcp.json")
+	case "windows":
+		if appData := os.Getenv("APPDATA"); appData != "" && homeDir == userHomeQuiet() {
+			return filepath.Join(appData, "Code", "User", "mcp.json")
+		}
+		return filepath.Join(homeDir, "AppData", "Roaming", "Code", "User", "mcp.json")
+	default:
+		return filepath.Join(homeDir, ".config", "Code", "User", "mcp.json")
+	}
+}
+
+func userHomeQuiet() string {
+	h, _ := os.UserHomeDir()
+	return h
 }
 
 func inspectClient(t *ClientTarget) {
@@ -103,6 +158,32 @@ func inspectClient(t *ClientTarget) {
 	t.Installed = true
 	if cmd, ok := entry["command"].(string); ok {
 		t.InstalledCmd = cmd
+	} else if cmdArr, ok := entry["command"].([]any); ok && len(cmdArr) > 0 {
+		if first, ok := cmdArr[0].(string); ok {
+			t.InstalledCmd = first
+		}
+	}
+}
+
+func clientEntryObject(t ClientTarget, binPath string) map[string]any {
+	switch t.EntryStyle {
+	case "vscode":
+		return map[string]any{
+			"type":    "stdio",
+			"command": binPath,
+			"args":    []string{"mcp"},
+		}
+	case "opencode":
+		return map[string]any{
+			"type":    "local",
+			"command": []string{binPath, "mcp"},
+			"enabled": true,
+		}
+	default:
+		return map[string]any{
+			"command": binPath,
+			"args":    []string{"mcp"},
+		}
 	}
 }
 
@@ -133,10 +214,7 @@ func InstallClient(t ClientTarget, binPath string) error {
 	if !ok || servers == nil {
 		servers = make(map[string]any)
 	}
-	servers["pulse"] = map[string]any{
-		"command": binPath,
-		"args":    []string{"mcp"},
-	}
+	servers["pulse"] = clientEntryObject(t, binPath)
 	root[t.RootKey] = servers
 
 	return writeJSONAtomic(t.ConfigPath, root)
@@ -201,7 +279,17 @@ func SnippetForClient(t ClientTarget, binPath string) string {
 	if t.Format == "toml" {
 		return fmt.Sprintf("[%s.pulse]\ncommand = %s\nargs = [\"mcp\"]", t.RootKey, strconv.Quote(binPath))
 	}
-	return SnippetJSON(binPath)
+	rootKey := t.RootKey
+	if rootKey == "" {
+		rootKey = "mcpServers"
+	}
+	cfg := map[string]any{
+		rootKey: map[string]any{
+			"pulse": clientEntryObject(t, binPath),
+		},
+	}
+	b, _ := json.MarshalIndent(cfg, "", "  ")
+	return string(b)
 }
 
 // --- Comment-preserving TOML helpers for Codex (~/.codex/config.toml) ---

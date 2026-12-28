@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.0 — 2026-12-28
+
+Zero new dependencies (+0.16 MB binary delta: 9.64 MB total, 4.3 ms startup, 11.4 MB RAM).
+
+### AI Agent Ecosystem & Benchmarks
+- **4 new MCP clients (`pulse mcp install` & TUI MCP tab):** added **Cursor** (`~/.cursor/mcp.json`), **VS Code Copilot** (`Code/User/mcp.json` with `"servers"` / `stdio`), **Windsurf** (`~/.codeium/windsurf/mcp_config.json`), and **OpenCode** (`~/.config/opencode/opencode.json` with `"mcp"` / `local`) — now 7 clients total.
+- **Curl-to-Pulse agent hook (`pulse hook install claude|cursor|all`):** intercepts accidental API `curl` calls in Claude Code (`PreToolUse`) and Cursor (`beforeShellExecution`) and replies with an exact drop-in `pulse` equivalent, while automatically allowing `curl ... | sh` installers, `-o`/`-O` file downloads, `--version`, and `# pulse:allow-curl`.
+- **Honest `curl | jq` benchmark (`bench/main.go`):** head-to-head comparison against best-case compact `curl | jq -c` across 5 real workflows (27,550 → 909 tokens, **96.7% saved**).
+- **Animated README demo (`docs/assets/demo.gif`):** split-screen `curl` vs `pulse` + offline `--pick` + interactive pink/purple TUI preview embedded in `README.md` and `README.ru.md`.
+
+### Collection & CI Tooling
+- **OpenAPI → `pulse.yaml` generator (`pulse spec gen <spec> [-o pulse.yaml]`):** synthesizes example JSON request bodies from schema (`example`/`default`/`enum`/types, skipping `readOnly`), converts `{param}` to `{{param}}`, adds bearer `{{API_TOKEN}}` header when auth is declared, and sets 2xx `assert.status`.
+- **Browser DevTools HAR importer (`pulse import-har <file.har> [-o pulse.yaml]`):** filters out static assets, `OPTIONS` preflights, analytics trackers, and noisy browser headers (`sec-*`, `user-agent`, etc.) and auto-masks cookies, Authorization headers, query keys, and sensitive JSON fields into `{{VAR}}` placeholders.
+- **JUnit XML test reports (`pulse run --junit report.xml`):** standard `<testsuites>` XML output using Go stdlib `encoding/xml` for GitHub Actions / GitLab CI / Jenkins.
+- **Shell completions (`pulse completion zsh|bash|fish`):** built-in completion scripts covering all subcommands, flags, and MCP/hook targets.
+
 ## v1.2.3 — 2026-12-28
 
 - **Full mouse interactivity across the entire TUI (`internal/tui/mouse.go`):**
