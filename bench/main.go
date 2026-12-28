@@ -15,7 +15,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/lux0ra/pulse/internal/shrink"
@@ -685,15 +684,7 @@ func runCmdRSS(bin string, args []string, env []string) (string, float64, error)
 	if err != nil {
 		return out.String(), 0, err
 	}
-	var rssMB float64
-	if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
-		if runtime.GOOS == "darwin" {
-			rssMB = float64(ru.Maxrss) / (1024 * 1024)
-		} else {
-			rssMB = float64(ru.Maxrss) / 1024.0
-		}
-	}
-	return out.String(), rssMB, nil
+	return out.String(), extractPeakRSSMB(cmd.ProcessState), nil
 }
 
 func medianDurationMs(runs int, fn func()) float64 {
