@@ -32,32 +32,11 @@ func (m model) updateMCP(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mcpIdx--
 		}
 	case "enter":
-		if m.mcpIdx >= 0 && m.mcpIdx < len(m.mcpClients) {
-			target := m.mcpClients[m.mcpIdx]
-			if err := mcp.InstallClient(target, m.mcpBin); err != nil {
-				m.notice = "MCP install failed: " + err.Error()
-			} else {
-				m.refreshMCPClients()
-				m.notice = "Connected Pulse MCP -> " + target.Name
-			}
-		}
+		m.installSelectedMCP()
 	case "d", "backspace", "delete":
-		if m.mcpIdx >= 0 && m.mcpIdx < len(m.mcpClients) {
-			target := m.mcpClients[m.mcpIdx]
-			if err := mcp.UninstallClient(target); err != nil {
-				m.notice = "MCP remove failed: " + err.Error()
-			} else {
-				m.refreshMCPClients()
-				m.notice = "Removed Pulse MCP from " + target.Name
-			}
-		}
+		m.removeSelectedMCP()
 	case "y":
-		snippet := mcp.SnippetJSON(m.mcpBin)
-		if m.mcpIdx >= 0 && m.mcpIdx < len(m.mcpClients) {
-			snippet = mcp.SnippetForClient(m.mcpClients[m.mcpIdx], m.mcpBin)
-		}
-		m.notice = "Copied MCP config snippet to clipboard"
-		return m, copyOSC52(snippet, m.interactive)
+		return m, m.copySelectedMCPSnippet()
 	case "r":
 		m.refreshMCPClients()
 		m.notice = "Refreshed MCP client status"

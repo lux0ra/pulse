@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.2.2-18181b?style=flat-square" alt="Release: v1.2.2" />
+  <img src="https://img.shields.io/badge/release-v1.2.3-18181b?style=flat-square" alt="Release: v1.2.3" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code-18181b?style=flat-square" alt="MCP ready" />
 </p>

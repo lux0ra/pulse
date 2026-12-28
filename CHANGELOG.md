@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.3 — 2026-12-28
+
+- **Full mouse interactivity across the entire TUI (`internal/tui/mouse.go`):**
+  - **History view:** clickable `Summary | Schema | Headers | Raw | Diff` sub-tabs, clickable history rows (single-click to inspect, double-click to open in `Send`), and pane-aware scroll wheel (left pane scrolls history list, right pane scrolls response).
+  - **Send view:** left-click and right-click on HTTP method chip (cycle forward/backward), clickable URL/Send button, clickable Headers/Body drawer inputs and `--pick` filter input, clickable `Summary..Diff` sub-tabs.
+  - **Tests view:** clickable collection header (cycle collections), clickable test steps (single-click to select, double-click to run), clickable empty-state buttons (`Create starter pulse.yaml` / `Re-scan folder`), and pane-aware scroll wheel.
+  - **MCP view:** clickable client rows (single-click to select, double-click to connect), clickable `Install / Update`, `Disconnect`, and `Copy JSON` actions.
+  - **Top bar, Footer & Overlays:** clickable token-savings badge, clickable footer shortcut hints (single source of truth), clickable items inside Command Palette (`Ctrl+K`) and environment chips inside Environments modal (`Ctrl+E`), scroll wheel inside overlays, and click-outside-to-close for modals.
+- **Cross-platform `bench` fix:** split `extractPeakRSSMB` into `bench/rss_unix.go` and `bench/rss_windows.go` so `go vet ./...` passes cleanly on Windows.
+
 ## v1.2.2 — 2026-12-28
 
 - **MCP `pulse_request` header resilience:** normalize header keys with accidental extra quotes or trailing colons (e.g. `"\"User-Agent\""` → `User-Agent`) and accept stringified JSON `headers`/`form` objects from LLM tool callers.

@@ -9,6 +9,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/lux0ra/pulse/internal/collection"
+	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/shrink"
 	"github.com/lux0ra/pulse/internal/store"
 )
@@ -201,5 +203,238 @@ func TestTUISaveRequestToCollectionMasksSecrets(t *testing.T) {
 	}
 	if !strings.Contains(content, "Authorization: '{{AUTHORIZATION}}'") || !strings.Contains(content, "item: coffee") {
 		t.Fatalf("unexpected saved collection YAML:\n%s", content)
+	}
+}
+
+func findRenderedPos(view, needle string) (x, y int, ok bool) {
+	clean := security.StripANSI(view)
+	for row, line := range strings.Split(clean, "\n") {
+		if idx := strings.Index(line, needle); idx >= 0 {
+			// Compute display column width before needle.
+			col := lipgloss.Width(line[:idx])
+			return col, row, true
+		}
+	}
+	return 0, 0, false
+}
+
+func TestTUIFullMouseInteractivityMatchesRenderedCoordinates(t *testing.T) {
+	m := newModel("1.2.3-test")
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	m.store = st
+	// Save 2 entries (newest is returned first by List)
+	for _, item := range []struct {
+		meta store.EntryMeta
+		body string
+	}{
+		{store.EntryMeta{Method: "GET", URL: "https://ex.io/first", StatusCode: 200, Status: "200 OK"}, `{"n":1}`},
+		{store.EntryMeta{Method: "POST", URL: "https://ex.io/second", StatusCode: 201, Status: "201 Created"}, `{"n":2}`},
+	} {
+		ws, err := st.BeginWrite(nil)
+		if err != nil {
+			t.Fatalf("BeginWrite: %v", err)
+		}
+		_, _ = ws.Write([]byte(item.body))
+		if _, err := ws.Commit(item.meta); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	}
+	m.collections = []*collection.Collection{{
+		Name:    "Demo Suite",
+		BaseURL: "https://ex.io",
+		Requests: []collection.RequestSpec{
+			{Name: "step-one", Method: "GET", URL: "/one"},
+			{Name: "step-two", Method: "POST", URL: "/two"},
+		},
+	}}
+	m.envNames = []string{"default", "dev", "prod"}
+	m.envIdx = 0
+	m.activeEnv = "default"
+
+	const w, h = 110, 30
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+	m = updated.(model)
+	m.hasResp = true
+	m.curMeta = store.EntryMeta{ID: "r_111111111111", Method: "GET", URL: "https://ex.io/first", StatusCode: 200, Status: "200 OK"}
+	m.curAnalysis = &shrink.Analysis{Kind: "json", Schema: "{ok:bool}", Sample: "{ok=true}"}
+	m.curRaw = `{"ok":true}`
+	m.curDiff = "diff r_1 -> r_2"
+
+	// 1. Send view: click every response sub-tab (Summary..Diff) + right/left click method chip.
+	for wantIdx, tabName := range respModes {
+		tx, ty, found := findRenderedPos(m.View(), tabName)
+		if !found {
+			t.Fatalf("Send sub-tab %q not found in rendered view", tabName)
+		}
+		updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: tx + 1, Y: ty})
+		m = updated.(model)
+		if m.respMode != wantIdx {
+			t.Fatalf("clicking Send sub-tab %q at (%d,%d) expected respMode=%d, got %d", tabName, tx, ty, wantIdx, m.respMode)
+		}
+	}
+	mx0, my0, found := findRenderedPos(m.View(), "GET ▾")
+	if !found {
+		t.Fatalf("method chip not found in Send view")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: mx0 + 1, Y: my0})
+	m = updated.(model)
+	if m.methodIdx != 1 {
+		t.Fatalf("left-clicking method chip expected methodIdx=1 (POST), got %d", m.methodIdx)
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonRight, X: mx0 + 1, Y: my0})
+	m = updated.(model)
+	if m.methodIdx != 0 {
+		t.Fatalf("right-clicking method chip expected methodIdx=0 (GET), got %d", m.methodIdx)
+	}
+
+	// 2. Click "History" in top bar.
+	x, y, ok := findRenderedPos(m.View(), "History")
+	if !ok {
+		t.Fatalf("History tab not found in rendered view")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x + 1, Y: y})
+	m = updated.(model)
+	if m.view != viewHistory {
+		t.Fatalf("clicking History at (%d,%d) did not switch to viewHistory (got %d)", x, y, m.view)
+	}
+
+	// 3. Click every response sub-tab (Summary, Schema, Headers, Raw, Diff) directly in History!
+	for wantIdx, tabName := range respModes {
+		tx, ty, found := findRenderedPos(m.View(), tabName)
+		if !found {
+			t.Fatalf("History sub-tab %q not found in rendered view", tabName)
+		}
+		updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: tx + 1, Y: ty})
+		m = updated.(model)
+		if m.respMode != wantIdx {
+			t.Fatalf("clicking History sub-tab %q at (%d,%d) expected respMode=%d, got %d", tabName, tx, ty, wantIdx, m.respMode)
+		}
+	}
+
+	// 4. Click second item in History left list (single click selects, double click opens in Send).
+	hx, hy, found := findRenderedPos(m.View(), "/fir")
+	if !found {
+		t.Fatalf("second history row (/fir) not found in view:\n%s", security.StripANSI(m.View()))
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: hx, Y: hy})
+	m = updated.(model)
+	if m.historyIdx != 1 {
+		t.Fatalf("clicking second history row at (%d,%d) expected historyIdx=1, got %d", hx, hy, m.historyIdx)
+	}
+	// Second immediate click on same row triggers double-click -> opens in Send!
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: hx, Y: hy})
+	m = updated.(model)
+	if m.view != viewSend {
+		t.Fatalf("double-clicking history row expected viewSend, got %d", m.view)
+	}
+
+	// 5. Switch to Tests view by clicking "Tests", click step-two, then click footer "Edit".
+	tx, ty, _ := findRenderedPos(m.View(), "Tests")
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: tx, Y: ty})
+	m = updated.(model)
+	if m.view != viewTests {
+		t.Fatalf("clicking Tests did not switch to viewTests")
+	}
+	stx, sty, found := findRenderedPos(m.View(), "step-two")
+	if !found {
+		t.Fatalf("step-two not found in Tests view")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: stx, Y: sty})
+	m = updated.(model)
+	if m.stepIdx != 1 {
+		t.Fatalf("clicking step-two expected stepIdx=1, got %d", m.stepIdx)
+	}
+	ex, ey, found := findRenderedPos(m.View(), "Edit")
+	if !found {
+		t.Fatalf("footer 'Edit' not found in Tests view")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: ex, Y: ey})
+	m = updated.(model)
+	if m.view != viewSend || m.urlInput.Value() != "https://ex.io/two" {
+		t.Fatalf("clicking footer Edit expected viewSend with https://ex.io/two, got view=%d url=%q", m.view, m.urlInput.Value())
+	}
+
+	// 6. Switch to MCP view by clicking "MCP" in top bar, then click "Codex" in left list.
+	mx, my, _ := findRenderedPos(m.View(), "MCP")
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: mx, Y: my})
+	m = updated.(model)
+	if m.view != viewMCP {
+		t.Fatalf("clicking MCP did not switch to viewMCP")
+	}
+	if len(m.mcpClients) >= 2 {
+		cx, cy, found := findRenderedPos(m.View(), "Codex")
+		if !found {
+			t.Fatalf("Codex client row not found in MCP view")
+		}
+		updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: cx, Y: cy})
+		m = updated.(model)
+		if m.mcpIdx != 1 {
+			t.Fatalf("clicking Codex at (%d,%d) expected mcpIdx=1, got %d", cx, cy, m.mcpIdx)
+		}
+	}
+
+	// 7. Click env pill -> Env modal opens -> click "prod" chip -> switches env -> click outside closes.
+	evx, evy, found := findRenderedPos(m.View(), "env: default")
+	if !found {
+		t.Fatalf("env pill not found in top bar")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: evx + 1, Y: evy})
+	m = updated.(model)
+	if !m.showEnvModal {
+		t.Fatalf("clicking env pill did not open Env modal")
+	}
+	px, py, found := findRenderedPos(m.View(), "prod")
+	if !found {
+		t.Fatalf("'prod' chip not found in Env modal")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: px, Y: py})
+	m = updated.(model)
+	if m.activeEnv != "prod" {
+		t.Fatalf("clicking 'prod' chip at (%d,%d) expected activeEnv=prod, got %q", px, py, m.activeEnv)
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 1, Y: 3})
+	m = updated.(model)
+	if m.showEnvModal {
+		t.Fatalf("clicking outside Env modal did not close it")
+	}
+
+	// 8. Switch to Send view, open Command Palette by clicking footer "Commands",
+	// click an actual palette item ("Toggle Headers"), then open again and click outside to close!
+	sx, sy, _ := findRenderedPos(m.View(), "Send")
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: sx, Y: sy})
+	m = updated.(model)
+	fx, fy, found := findRenderedPos(m.View(), "Commands")
+	if !found {
+		t.Fatalf("footer 'Commands' not found")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: fx, Y: fy})
+	m = updated.(model)
+	if !m.showPalette {
+		t.Fatalf("clicking footer 'Commands' at (%d,%d) did not open Command Palette", fx, fy)
+	}
+	// Click "Toggle Headers" directly inside Command Palette
+	thx, thy, found := findRenderedPos(m.View(), "Toggle Headers")
+	if !found {
+		t.Fatalf("'Toggle Headers' not found in Command Palette")
+	}
+	wasExtras := m.showExtras
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: thx + 1, Y: thy})
+	m = updated.(model)
+	if m.showPalette || m.showExtras == wasExtras {
+		t.Fatalf("clicking 'Toggle Headers' at (%d,%d) expected palette closed & showExtras toggled (showPalette=%v, showExtras=%v)", thx, thy, m.showPalette, m.showExtras)
+	}
+	// Re-open palette and click outside to close
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: fx, Y: fy})
+	m = updated.(model)
+	if !m.showPalette {
+		t.Fatalf("re-opening palette via footer failed")
+	}
+	updated, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 1, Y: 3})
+	m = updated.(model)
+	if m.showPalette {
+		t.Fatalf("clicking outside palette did not close it")
 	}
 }

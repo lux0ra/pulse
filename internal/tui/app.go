@@ -144,6 +144,10 @@ type model struct {
 	mcpBin     string
 	mcpClients []mcp.ClientTarget
 	mcpIdx     int
+
+	// Mouse double-click tracking
+	lastClickAt  time.Time
+	lastClickKey string
 }
 
 // Run launches Pulse's redesigned interactive TUI with mouse support.
@@ -502,102 +506,6 @@ func (m *model) resizeLayout() {
 	}
 }
 
-func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.width <= 0 || m.height <= 0 {
-		return m, nil
-	}
-	// Block background mouse clicks while a modal overlay is open.
-	if m.showPalette || m.showEnvModal {
-		return m, nil
-	}
-	// Scroll wheel always scrolls the response viewport smoothly.
-	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
-		if m.vpReady {
-			var cmd tea.Cmd
-			m.viewport, cmd = m.viewport.Update(msg)
-			return m, cmd
-		}
-		return m, nil
-	}
-	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
-		return m, nil
-	}
-
-	// Row 0: Top navigation bar clicks (computed from exact rendered widths)
-	if msg.Y == 0 {
-		envName := m.activeEnv
-		if envName == "" {
-			envName = "default"
-		}
-		envW := lipgloss.Width(m.theme.envChip.Render("env: " + envName))
-		if msg.X >= m.width-envW {
-			m.showEnvModal = true
-			m.showPalette = false
-			m.blurInputs()
-			m.refreshEnvPreview()
-			return m, nil
-		}
-		x := lipgloss.Width(renderBrandMark(m.tick, m.loading)) + 2
-		sepW := lipgloss.Width(m.theme.muted.Render(" · "))
-		for i, name := range viewTitles {
-			var rendered string
-			if viewMode(i) == m.view {
-				rendered = m.theme.navActive.Render(name)
-			} else {
-				rendered = m.theme.navIdle.Render(name)
-			}
-			itemW := lipgloss.Width(rendered)
-			if msg.X >= x && msg.X < x+itemW {
-				return m, m.switchView(viewMode(i))
-			}
-			x += itemW + sepW
-		}
-	}
-
-	// Send view request bar clicks (rows 2-4): method chip, URL bar, Send button
-	if m.view == viewSend && msg.Y >= 2 && msg.Y <= 4 {
-		methodW := lipgloss.Width(m.theme.methodChip(httpMethods[m.methodIdx])) + 3
-		sendW := lipgloss.Width(m.theme.sendBtn.Render("⏎ Send")) + 3
-		if msg.X <= methodW {
-			m.methodIdx = (m.methodIdx + 1) % len(httpMethods)
-			return m, nil
-		}
-		if msg.X >= m.width-sendW {
-			return m, m.sendRequestCmd()
-		}
-		m.setFocus(0)
-		return m, nil
-	}
-
-	// Clickable response sub-tabs row when a response is shown in Send view
-	if m.view == viewSend && m.hasResp {
-		tabY := 10
-		if m.showExtras {
-			tabY += 4
-		}
-		if msg.Y == tabY {
-			x := 2 // card border (1) + padding (1)
-			for i, name := range respModes {
-				var rendered string
-				if i == m.respMode {
-					rendered = m.theme.chipActive.Render(name)
-				} else {
-					rendered = m.theme.chip.Render(name)
-				}
-				tw := lipgloss.Width(rendered)
-				if msg.X >= x && msg.X < x+tw {
-					m.respMode = i
-					m.syncViewport()
-					return m, nil
-				}
-				x += tw + 2 // "  " separator
-			}
-		}
-	}
-
-	return m, nil
-}
-
 func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
@@ -871,43 +779,7 @@ func (m model) updateTests(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.notice = "Running " + col.Name
 		return m, m.runSuiteCmd(col, "")
 	case "e":
-		if m.stepIdx < len(col.Requests) {
-			step := col.Requests[m.stepIdx]
-			u := step.URL
-			if !strings.Contains(u, "://") && col.BaseURL != "" {
-				u = strings.TrimRight(col.BaseURL, "/") + "/" + strings.TrimLeft(u, "/")
-			}
-			m.urlInput.SetValue(u)
-			for i, meth := range httpMethods {
-				if strings.EqualFold(meth, step.Method) {
-					m.methodIdx = i
-					break
-				}
-			}
-			var hdrs []string
-			for k, v := range step.Headers {
-				hdrs = append(hdrs, k+": "+v)
-			}
-			sort.Strings(hdrs)
-			m.hdrInput.SetValue(strings.Join(hdrs, "; "))
-			m.fullBody = ""
-			if step.Body != nil {
-				if s, ok := step.Body.(string); ok {
-					m.fullBody = s
-					m.bodyInput.SetValue(compactOneLineBody(s))
-				} else if jb, err := json.MarshalIndent(step.Body, "", "  "); err == nil {
-					m.fullBody = string(jb)
-					m.bodyInput.SetValue(compactOneLineBody(string(jb)))
-				}
-				m.showExtras = true
-			} else {
-				m.bodyInput.SetValue("")
-			}
-			m.view = viewSend
-			m.setFocus(0)
-			m.resizeLayout()
-			m.notice = "Loaded step " + step.Name + " into Send"
-		}
+		m.loadSelectedTestIntoSend()
 	case "[":
 		if m.colIdx > 0 {
 			m.colIdx--
@@ -961,19 +833,7 @@ func (m model) updateHistory(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.inspectRefCmd(m.history[m.historyIdx].ID, "")
 		}
 	case "enter":
-		// Open this historical request back in Send view.
-		e := m.history[m.historyIdx]
-		m.urlInput.SetValue(e.URL)
-		for i, meth := range httpMethods {
-			if meth == e.Method {
-				m.methodIdx = i
-				break
-			}
-		}
-		m.view = viewSend
-		m.setFocus(3)
-		m.resizeLayout()
-		return m, m.inspectRefCmd(e.ID, "")
+		return m.openHistoryEntryInSend(m.historyIdx)
 	case "d":
 		m.respMode = 4 // Switch straight to Diff panel!
 		m.syncViewport()
@@ -1746,46 +1606,10 @@ func (m model) viewHistoryScreen(w, availH int) string {
 }
 
 func (m model) viewFooter(w int) string {
-	var hints []string
-	switch m.view {
-	case viewSend:
-		hints = []string{
-			m.theme.hint("Enter", "Send"),
-			m.theme.hint("Ctrl+K", "Commands"),
-			m.theme.hint("Ctrl+B", "Body"),
-			m.theme.hint("Ctrl+O", "Editor"),
-			m.theme.hint("Ctrl+S", "Save"),
-			m.theme.hint("Ctrl+E", "Env"),
-			m.theme.hint("y", "Copy"),
-			m.theme.hint("Ctrl+C", "Quit"),
-		}
-	case viewTests:
-		hints = []string{
-			m.theme.hint("↑/↓", "Select"),
-			m.theme.hint("Enter", "Run step"),
-			m.theme.hint("r", "Run all"),
-			m.theme.hint("e", "Edit"),
-			m.theme.hint("1-4", "Views"),
-			m.theme.hint("q", "Quit"),
-		}
-	case viewHistory:
-		hints = []string{
-			m.theme.hint("↑/↓", "Browse"),
-			m.theme.hint("←/→", "View"),
-			m.theme.hint("d", "Diff"),
-			m.theme.hint("c", "Clear"),
-			m.theme.hint("Enter", "Open"),
-			m.theme.hint("q", "Quit"),
-		}
-	case viewMCP:
-		hints = []string{
-			m.theme.hint("↑/↓", "Client"),
-			m.theme.hint("Enter", "Connect"),
-			m.theme.hint("d", "Remove"),
-			m.theme.hint("y", "Copy JSON"),
-			m.theme.hint("1-4", "Views"),
-			m.theme.hint("q", "Quit"),
-		}
+	actions := m.footerActions()
+	hints := make([]string, len(actions))
+	for i, a := range actions {
+		hints[i] = m.theme.hint(a.key, a.label)
 	}
 
 	// Include as many hints as comfortably fit in width w without ever wrapping.
