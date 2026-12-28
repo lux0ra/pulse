@@ -36,7 +36,7 @@ import (
 )
 
 var (
-	version = "1.3.0"
+	version = "1.3.1"
 	commit  = "local"
 )
 
@@ -96,6 +96,8 @@ func run(args []string) int {
 		return cmdGraphQL(args[1:])
 	case "load", "bench":
 		return cmdLoad(args[1:])
+	case "watch", "poll":
+		return cmdWatch(args[1:])
 	case "from-curl":
 		return cmdFromCurl(args[1:])
 	case "import-postman", "from-postman":
@@ -129,6 +131,11 @@ func run(args []string) int {
 }
 
 func cmdMCP(args []string) int {
+	allowOSEnv := false
+	if len(args) > 0 && args[0] == "--allow-env" {
+		allowOSEnv = true
+		args = args[1:]
+	}
 	if len(args) > 0 {
 		binPath := mcp.PulseBinaryPath()
 		targets := mcp.DetectClients("", "")
@@ -192,6 +199,7 @@ func cmdMCP(args []string) int {
 	}
 	st, _ := store.Open("")
 	srv := mcp.NewServer(version, st)
+	srv.SetAllowOSEnv(allowOSEnv)
 	if err := srv.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "mcp error:", err)
 		return 1
@@ -832,11 +840,14 @@ func cmdInspect(args []string) int {
 		schemaOnly = false
 		domMode    = false
 		rawOut     = false
+		prettyOut  = false
+		outputFile = ""
 		traceOut   = false
 		asCurl     = false
 		jsonOut    = false
 		headerMode = shrink.HeadersSignal
 		maxTokens  = 500
+		maxTokSet  = false
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -860,6 +871,14 @@ func cmdInspect(args []string) int {
 				return usageErr("missing value for --grep")
 			}
 			grepPat = v
+		case a == "-o" || a == "--output":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			outputFile = v
+		case a == "--pretty":
+			prettyOut = true
 		case a == "--schema":
 			schemaOnly = true
 		case a == "--dom":
@@ -892,6 +911,7 @@ func cmdInspect(args []string) int {
 				return usageErr("invalid --max-tokens: " + v)
 			}
 			maxTokens = n
+			maxTokSet = true
 		case strings.HasPrefix(a, "-"):
 			return usageErr("unknown flag: " + a)
 		default:
@@ -924,6 +944,113 @@ func cmdInspect(args []string) int {
 		return agent.ExitUsage
 	}
 	defer f.Close()
+
+	// Offline export to file (-o / --output) without token truncation or untrusted-body wrappers.
+	if outputFile != "" {
+		if dir := filepath.Dir(outputFile); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
+		var written int64
+		if pickExpr != "" {
+			val, err := shrink.Pick(f, pickExpr)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return agent.ExitUsage
+			}
+			var outBytes []byte
+			if prettyOut {
+				outBytes, err = json.MarshalIndent(val, "", "  ")
+			} else {
+				outBytes, err = json.Marshal(val)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			outBytes = append(outBytes, '\n')
+			if err := os.WriteFile(outputFile, outBytes, 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			written = int64(len(outBytes))
+			fmt.Printf("saved: %s (%s, pick=%s, from %s)\n", outputFile, formatWatchBytes(written), pickExpr, meta.ID)
+			return agent.ExitOK
+		}
+		if prettyOut {
+			raw, err := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			var buf bytes.Buffer
+			if json.Indent(&buf, bytes.TrimSpace(raw), "", "  ") == nil {
+				buf.WriteByte('\n')
+				raw = buf.Bytes()
+			}
+			if err := os.WriteFile(outputFile, raw, 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			written = int64(len(raw))
+		} else {
+			outF, err := os.Create(outputFile)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			n, copyErr := io.Copy(outF, f)
+			closeErr := outF.Close()
+			if copyErr != nil {
+				fmt.Fprintln(os.Stderr, copyErr)
+				return 1
+			}
+			if closeErr != nil {
+				fmt.Fprintln(os.Stderr, closeErr)
+				return 1
+			}
+			written = n
+		}
+		fmt.Printf("saved: %s (%s, from %s)\n", outputFile, formatWatchBytes(written), meta.ID)
+		return agent.ExitOK
+	}
+
+	// Pretty-printed JSON output directly to terminal (--pretty).
+	if prettyOut {
+		var formatted []byte
+		if pickExpr != "" {
+			val, err := shrink.Pick(f, pickExpr)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return agent.ExitUsage
+			}
+			formatted, err = json.MarshalIndent(val, "", "  ")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		} else {
+			raw, err := io.ReadAll(io.LimitReader(f, 16*1024*1024))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			var buf bytes.Buffer
+			if json.Indent(&buf, bytes.TrimSpace(raw), "", "  ") == nil {
+				formatted = buf.Bytes()
+			} else {
+				formatted = raw
+			}
+		}
+		outStr := string(formatted)
+		if maxTokSet && maxTokens > 0 {
+			outStr, _ = shrink.TruncateToTokens(outStr, maxTokens, "\n...[truncated]")
+		}
+		fmt.Println(security.StripANSI(outStr))
+		return agent.ExitOK
+	}
 
 	if grepPat != "" {
 		matches, total := shrink.GrepStream(f, grepPat, 30)
@@ -2500,6 +2627,7 @@ USAGE:
   pulse gql <url> [query]       Send GraphQL query or compact --introspect
   pulse ws <ws://url> [-m msg]  Send/receive WebSocket frames (RFC 6455)
   pulse load <url> [-n 50 -c 5] Fast concurrent latency & RPS check
+  pulse watch <url> [-n 5 -i 1s] Live uncached API polling with per-tick diffs
   pulse from-curl "curl ..."    Convert/run curl command (--yaml, --run)
   pulse import-postman <file>   Convert Postman v2.x JSON collection to YAML
   pulse import-har <file.har>   Convert browser DevTools HAR to clean YAML

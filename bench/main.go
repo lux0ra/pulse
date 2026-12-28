@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/lux0ra/pulse/internal/shrink"
@@ -266,6 +267,17 @@ func main() {
 			mcpTool: "pulse_run",
 			mcpArgs: map[string]any{"file": suiteFile},
 		},
+		{
+			name: "15. Realtime API monitoring (5× live, Cache-Control: no-cache)",
+			curlArgs: [][]string{
+				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+			},
+			cliArgs: []string{"watch", srv.URL + "/realtime", "-n", "5", "-i", "0ms", "--no-cache"},
+		},
 	}
 
 	fmt.Println("## 2. Token Efficiency: `curl -i` vs `pulse` CLI vs `pulse mcp`")
@@ -290,9 +302,32 @@ func main() {
 		if err != nil {
 			fatalf("pulse CLI failed on %s: %v\n%s", sc.name, err, cliOut)
 		}
-		mcpOut, err := mcpClient.CallTool(sc.mcpTool, sc.mcpArgs)
-		if err != nil {
-			fatalf("pulse MCP failed on %s: %v", sc.name, err)
+		var mcpOut string
+		if sc.mcpTool != "" {
+			mcpOut, err = mcpClient.CallTool(sc.mcpTool, sc.mcpArgs)
+			if err != nil {
+				fatalf("pulse MCP failed on %s: %v", sc.name, err)
+			}
+		} else {
+			// Scenario 15 MCP: 5 live Cache-Control: no-cache polls (1st summary + 4 live semantic diffs)
+			var mb strings.Builder
+			for p := 0; p < 5; p++ {
+				mArgs := map[string]any{
+					"method":  "GET",
+					"url":     srv.URL + "/realtime",
+					"headers": map[string]string{"Cache-Control": "no-cache"},
+				}
+				if p > 0 {
+					mArgs["diff_ref"] = "@last"
+				}
+				out, callErr := mcpClient.CallTool("pulse_request", mArgs)
+				if callErr != nil {
+					fatalf("pulse MCP realtime poll %d failed: %v", p+1, callErr)
+				}
+				mb.WriteString(out)
+				mb.WriteByte('\n')
+			}
+			mcpOut = mb.String()
 		}
 
 		ct := shrink.EstimateTokens(curlOut.String())
@@ -417,6 +452,43 @@ func main() {
 		why:   "Compact route+schema map vs raw OpenAPI JSON",
 	})
 
+	// Case F: Realtime API monitoring (5 live uncached polls with Cache-Control: no-cache)
+	var jqRT strings.Builder
+	var pulseNoCacheRT strings.Builder
+	for p := 0; p < 5; p++ {
+		rtRaw, _ := runCmd("curl", []string{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"}, cliEnv)
+		var rtObj map[string]any
+		_ = json.Unmarshal([]byte(rtRaw), &rtObj)
+		// Even with compact jq picking only top metrics + first 5 workers per live tick:
+		var workersSubset []any
+		if ws, ok := rtObj["workers"].([]any); ok {
+			if len(ws) > 5 {
+				workersSubset = ws[:5]
+			} else {
+				workersSubset = ws
+			}
+		}
+		jb, _ := json.Marshal(map[string]any{
+			"tick":        rtObj["tick"],
+			"queue_depth": rtObj["queue_depth"],
+			"p99_ms":      rtObj["p99_ms"],
+			"workers":     workersSubset,
+		})
+		jqRT.Write(jb)
+		jqRT.WriteByte('\n')
+
+		pOut, _ := runCmd(absPulse, []string{"get", "--no-cache", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"}, cliEnv)
+		pulseNoCacheRT.WriteString(pOut)
+		pulseNoCacheRT.WriteByte('\n')
+	}
+	pulseWatchRT, _ := runCmd(absPulse, []string{"watch", srv.URL + "/realtime", "-n", "5", "-i", "0ms", "--no-cache"}, cliEnv)
+	jqCases = append(jqCases, jqCase{
+		name:  "Realtime monitoring (5× live, `no-cache`)",
+		jqTok: shrink.EstimateTokens(jqRT.String()),
+		pTok:  shrink.EstimateTokens(pulseWatchRT),
+		why:   fmt.Sprintf("5 live polls + exact per-tick diff (5× raw `--no-cache` = %d tok)", shrink.EstimateTokens(pulseNoCacheRT.String())),
+	})
+
 	var sumJQ, sumJP int
 	for _, c := range jqCases {
 		sumJQ += c.jqTok
@@ -533,6 +605,7 @@ func (c *mcpClient) Close() error {
 // --- Deterministic HTTP fixture server ---
 
 func startFixtureServer() *httptest.Server {
+	var rtTick atomic.Int64
 	addNoisyHeaders := func(w http.ResponseWriter) {
 		w.Header().Set("Server", "cloudflare")
 		w.Header().Set("Cf-Ray", "8a9b7c6d5e4f3a2b-FRA")
@@ -721,6 +794,38 @@ func startFixtureServer() *httptest.Server {
 		case "/openapi.json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(openAPIBody)
+		case "/realtime":
+			t := rtTick.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			w.Header().Set("Pragma", "no-cache")
+			workers := make([]map[string]any, 50)
+			for i := 0; i < 50; i++ {
+				state := "running"
+				prog := 40 + (i % 50)
+				if i == 0 {
+					prog = int((t*20)%100) + 1
+					if prog >= 80 {
+						state = "finishing"
+					}
+				}
+				workers[i] = map[string]any{
+					"id":          fmt.Sprintf("worker-%02d", i+1),
+					"region":      "eu-central-1",
+					"state":       state,
+					"progress":    prog,
+					"rps":         120 + (i % 30),
+					"mem_mb":      256 + (i % 64),
+					"last_commit": "ffd8d20",
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tick":        t,
+				"queue_depth": 50 - int(t%10)*4,
+				"p99_ms":      32 + int(t%7)*3,
+				"healthy":     true,
+				"workers":     workers,
+			})
 		case "/stream-large":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"total":100000,"items":[`))

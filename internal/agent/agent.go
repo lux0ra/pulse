@@ -382,13 +382,13 @@ func HelpAgent() string {
 	return `pulse — token-efficient HTTP & API CLI/MCP for AI agents (exit: 0=ok 2=usage 3=net 4=http 5=assert)
 REQUEST:  pulse <get|post|put|patch|delete|head> <url> [-H "K: V"] [-d body|@file|@-] [-F k=v|f=@file] [-q k=v] [-u user:pass] [-o file] [--retry N] [--paginate] [--snapshot] [--pick expr] [--schema] [--dom] [--diff @last] [-v|--trace] [--max-tokens 400] [--fail] [--json]
 BATCH:    pulse batch <METHOD> <URL> [<METHOD> <URL> ...]  (parallel multi-endpoint check in 1 call)
-INSPECT:  pulse inspect [@last|@prev|r_id] [--pick .a.b[0:3].{id,name}] [--schema] [--dom] [--grep text] [--headers all] [--raw] [-v|--trace] [--as-curl]
+INSPECT:  pulse inspect [@last|@prev|r_id] [--pick .a.b[0:3].{id,name}] [-o file] [--pretty] [--schema] [--dom] [--grep text] [--headers all] [--raw] [-v|--trace] [--as-curl]
 DIFF:     pulse diff [@prev] [@last]
 TEST:     pulse run [file.pulse.yaml] [--env name] [--only step] [--junit report.xml] [--fail-fast] [--var k=v]
 OPENAPI:  pulse spec <file|url> [--grep text] | pulse spec gen <file|url> [-o pulse.yaml]
 GRAPHQL:  pulse gql <url> [query] [--vars '{}'] [--introspect]
 WS:       pulse ws <ws://|wss://url> [-m 'msg'] [-n 1] [--wait 3s]
-LOAD:     pulse load <url> [-n 50] [-c 5]
+LOAD/WATCH: pulse load <url> [-n 50 -c 5] | pulse watch <url> [-n 5 -i 1s] [--until '$.status=ready']
 IMPORT:   pulse from-curl "curl ..." [--yaml|--run] | import-postman <file> | import-har <file.har>
 MCP/HOOK: pulse mcp [install <client|all>] | pulse hook install <claude|cursor|all>
 STATE:    pulse history [-n 10 | clear] | pulse stats [reset] | pulse cache clear

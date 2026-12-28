@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.1 — 2026-12-29
+
+- **Offline file export & pretty-print in `pulse inspect`:** added `-o` / `--output <file>` and `--pretty` so `pulse inspect @last -o orders.json` and `pulse inspect @last --pick data -o data.json --pretty` export clean raw or picked JSON directly from the local cache without re-fetching, token truncation, or `<untrusted-body>` wrappers.
+- **Live uncached API monitoring (`pulse watch <url> -n 5 -i 1s [--until '$.state=ready'] [--no-cache]`):** sends `Cache-Control: no-cache` on every poll, prints a compact summary on tick #1 and semantic JSON deltas on ticks #2..N; added Scenario #15 to `make bench` (10,638 → 402 tokens, −96.2% vs `curl`, −61.0% vs `curl | jq -c`).
+- **MCP security hardening (`internal/mcp`):**
+  - Sandboxed `output_file` in MCP `pulse_request` strictly inside the current working directory (blocking `..` traversal, symlink escapes, and sensitive dotfiles like `.env`, `.git`, `.ssh`, `.zshrc`).
+  - Isolated MCP `{{VAR}}` interpolation by default to project `.env` files (`security.LoadProjectEnv`), preventing prompt-injected URLs from exfiltrating unrelated host `os.Environ()` secrets (opt-in via `pulse mcp --allow-env`), while still redacting all host env secrets in outputs.
+- **Pattern-based secret auto-redaction (`internal/security/patterns.go`):** automatically masks high-confidence token formats (`ghp_`/`github_pat_`, `AKIA`/`ASIA`, `sk-proj-`/`sk-ant-`/`sk_live_`, `AIza`, `xox[baprs]-`, PEM private keys) across stdout and streaming cache writes even inside unknown response JSON keys.
+
 ## v1.3.0 — 2026-12-28
 
 Zero new dependencies (+0.16 MB binary delta: 9.64 MB total, 4.3 ms startup, 11.4 MB RAM).

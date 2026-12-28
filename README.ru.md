@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.3.0-18181b?style=flat-square" alt="Release: v1.3.0" />
+  <img src="https://img.shields.io/badge/release-v1.3.1-18181b?style=flat-square" alt="Release: v1.3.1" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-7%20AI%20Clients-18181b?style=flat-square" alt="MCP готов для 7 ИИ-клиентов" />
 </p>
@@ -142,6 +142,7 @@ pulse spec gen openapi.json -o pulse.yaml   # Сгенерировать гот�
 pulse import-har network.har -o pulse.yaml  # Превратить HAR из DevTools в чистый YAML без секретов
 pulse import-postman api.postman_collection.json -o pulse.yaml  # Переезд с Postman за 1 команду
 pulse run --junit report.xml                # Прогнать API-тесты (1 строка при успехе + JUnit XML)
+pulse watch https://api.example.com/status -n 5 -i 1s --until '$.state=ready'  # Живой мониторинг без кэша + diff
 pulse hook install claude                   # Перехватывать случайный curl агента -> pulse
 pulse completion zsh                        # Автодополнение (zsh, bash, fish)
 pulse stats                                 # Посмотреть, сколько токенов сэкономлено
@@ -163,8 +164,9 @@ pulse update                                # Обновиться до посл
 | HTML-страница ошибки 500 (~20 КБ) | 6 324 ток | **70 ток** | **70 ток** | **−98.9%** |
 | OpenAPI-спека (30 эндпоинтов) | 6 598 ток | **167 ток** | **167 ток** | **−97.5%** |
 | 4 URL сразу (`pulse batch`) | 28 365 ток | **187 ток** | **151 ток** | **−99.5%** |
+| Realtime-мониторинг API (5× live, `Cache-Control: no-cache`) | 10 638 ток | **402 ток** | **524 ток** | **−96.2%** |
 | Прогон 5 API-тестов (`pulse run`, всё ок) | 31 293 ток | **8 ток** | **8 ток** | **−100.0%** |
-| **Всего по 14 сценариям** | **139 242 ток** | **2 268 ток** | **2 229 ток** | **−98.4%** |
+| **Всего по 15 сценариям** | **149 880 ток** | **2 670 ток** | **2 753 ток** | **−98.2%** |
 
 ### 🤔 А почему не просто `curl | jq`?
 
@@ -177,7 +179,8 @@ pulse update                                # Обновиться до посл
 | JSON с 40 КБ base64 + JWT | 13 989 ток | **115 ток** | **−99.2%** | `jq` льёт сырой base64/JWT; Pulse сворачивает и режет секреты |
 | HTML-каталог (48 карточек) | 12 830 ток | **231 ток** | **−98.2%** | `jq` не умеет в HTML; `--dom` даёт чистые селекторы |
 | Поиск по OpenAPI (`orders`) | 316 ток | **167 ток** | **−47.2%** | Карта маршрутов вместо сырого OpenAPI JSON |
-| **ИТОГО (`curl \| jq` vs `pulse`)** | **27 550 ток** | **909 ток** | **−96.7%** | |
+| Realtime-мониторинг (5× live, `no-cache`) | 1 037 ток | **404 ток** | **−61.0%** | 5 живых запросов + точный diff на каждый тик |
+| **ИТОГО (`curl \| jq` vs `pulse`)** | **28 587 ток** | **1 313 ток** | **−95.4%** | |
 
 - **Размер бинарника:** `9.64 МБ` (`8.20 МБ` без TUI)
 - **Запуск:** `~4.3 мс` (быстрее системного `curl` — `4.9 мс`)

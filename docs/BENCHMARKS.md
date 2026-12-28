@@ -48,7 +48,8 @@ make bench
 | 12. Auto-pagination (3 pages) | 2,991 | **279** | **278** | **90.7%** | **90.7%** |
 | 13. OpenAPI 3.0 spec discovery (30 routes) | 6,598 | **167** | **167** | **97.5%** | **97.5%** |
 | 14. 5-step API test suite (all pass) | 31,293 | **8** | **8** | **100.0%** | **100.0%** |
-| **TOTAL** | **139,242** | **2,268** | **2,229** | **98.4%** | **98.4%** |
+| 15. Realtime API monitoring (5× live, `Cache-Control: no-cache`) | 10,638 | **402** | **524** | **96.2%** | **95.1%** |
+| **TOTAL (15 scenarios)** | **149,880** | **2,670** | **2,753** | **98.2%** | **98.2%** |
 
 ### Honest Comparison: `curl | jq -c` vs `pulse`
 
@@ -59,7 +60,8 @@ make bench
 | JSON with 40 KB base64 + JWT | 13,989 | **115** | **99.2%** | `jq` dumps raw base64 & JWT; Pulse folds + redacts |
 | HTML catalog scraping (48 cards) | 12,830 | **231** | **98.2%** | `jq` cannot parse HTML; Pulse `--dom` extracts structure |
 | OpenAPI filter (`orders` routes) | 316 | **167** | **47.2%** | Compact route+schema map vs raw OpenAPI JSON |
-| **TOTAL (`curl \| jq` vs `pulse`)** | **27,550** | **909** | **96.7%** | |
+| Realtime monitoring (5× live, `no-cache`) | 1,037 | **404** | **61.0%** | 5 live polls + exact per-tick diff (5× raw `--no-cache` = 1,086 tok) |
+| **TOTAL (`curl \| jq` vs `pulse`)** | **28,587** | **1,313** | **95.4%** | |
 
 ### CLI vs MCP Session Overhead
 

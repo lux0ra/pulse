@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,9 +31,10 @@ const maxMCPMessageBytes = 32 * 1024 * 1024 // 32 MiB soft cap per JSON-RPC mess
 // Server is a lightweight, zero-dependency MCP stdio server exposing Pulse directly to AI agents.
 // It reuses one pooled HTTP client and cache across the entire session for sub-millisecond dispatch.
 type Server struct {
-	version string
-	client  *httpclient.Client
-	store   *store.Store
+	version    string
+	client     *httpclient.Client
+	store      *store.Store
+	allowOSEnv bool
 }
 
 // NewServer constructs an MCP server instance.
@@ -41,6 +44,12 @@ func NewServer(version string, st *store.Store) *Server {
 		client:  httpclient.NewClient(),
 		store:   st,
 	}
+}
+
+// SetAllowOSEnv toggles whether MCP pulse_request may interpolate host os.Environ() variables
+// in addition to project .env files. Default is false for prompt-injection defense.
+func (s *Server) SetAllowOSEnv(allow bool) {
+	s.allowOSEnv = allow
 }
 
 type rpcID struct {
@@ -308,7 +317,23 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			follow = *a.FollowRedirects
 		}
 		red := security.NewRedactor()
-		vars := security.LoadEnv(".", "", red)
+		var vars map[string]string
+		if s.allowOSEnv {
+			vars = security.LoadEnv(".", "", red)
+		} else {
+			vars = security.LoadProjectEnv(".", "", red)
+		}
+		safeOutFile := ""
+		if strings.TrimSpace(a.OutputFile) != "" {
+			validated, vErr := validateMCPOutputPath(a.OutputFile)
+			if vErr != nil {
+				return "output_file blocked by MCP sandbox: " + vErr.Error(), true
+			}
+			if mkErr := os.MkdirAll(filepath.Dir(validated), 0o755); mkErr != nil {
+				return "output_file mkdir failed: " + mkErr.Error(), true
+			}
+			safeOutFile = validated
+		}
 		hdrs := make(http.Header)
 		for rawK, v := range a.Headers {
 			k := cleanHeaderKey(rawK)
@@ -333,7 +358,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			FollowRedirects: follow,
 			Retries:         a.Retries,
 			Insecure:        a.Insecure,
-			OutputFile:      a.OutputFile,
+			OutputFile:      safeOutFile,
 		}
 		if a.Body != "" {
 			exp := collection.Interpolate(a.Body, vars)
@@ -403,7 +428,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			MaxTokens: a.MaxTokens,
 			Trace:     a.Trace,
 		})
-		if a.OutputFile != "" {
+		if safeOutFile != "" {
 			out += fmt.Sprintf("\nsaved: %s (%d bytes)", a.OutputFile, res.Meta.BodySize)
 		}
 		out = red.RedactString(out)
@@ -627,7 +652,12 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			return "requests array is empty", true
 		}
 		red := security.NewRedactor()
-		vars := security.LoadEnv(".", "", red)
+		var vars map[string]string
+		if s.allowOSEnv {
+			vars = security.LoadEnv(".", "", red)
+		} else {
+			vars = security.LoadProjectEnv(".", "", red)
+		}
 		lines := make([]string, len(a.Requests))
 		var failCnt atomic.Int64
 		sem := make(chan struct{}, 16)
@@ -809,5 +839,86 @@ func toolDefinitions() []map[string]any {
 				},
 			},
 		},
+	}
+}
+
+var blockedMCPPathSegments = map[string]bool{
+	".git":      true,
+	".ssh":      true,
+	".gnupg":    true,
+	".aws":      true,
+	".claude":   true,
+	".cursor":   true,
+	".codex":    true,
+	".gemini":   true,
+	".config":   true,
+	".env":      true,
+	".env.local": true,
+	".bashrc":   true,
+	".zshrc":    true,
+	".profile":  true,
+	".zprofile": true,
+	".bash_profile": true,
+}
+
+// validateMCPOutputPath restricts MCP output_file writes to non-hidden/non-sensitive paths
+// strictly inside the current working directory (preventing prompt-injection file overwrites).
+func validateMCPOutputPath(rawPath string) (string, error) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return "", errors.New("empty path")
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("resolve working dir: %w", err)
+	}
+	realCwd := cwd
+	if eval, err := filepath.EvalSymlinks(cwd); err == nil && eval != "" {
+		realCwd = eval
+	}
+	absTarget := p
+	if !filepath.IsAbs(absTarget) {
+		absTarget = filepath.Join(realCwd, p)
+	}
+	absTarget = filepath.Clean(absTarget)
+
+	// Resolve symlinks on the deepest existing ancestor to block symlink escapes.
+	resolvedTarget, err := resolveDeepestAncestor(absTarget)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(realCwd, resolvedTarget)
+	if err != nil {
+		return "", errors.New("path must be inside working directory")
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes working directory", rawPath)
+	}
+	// Block writes to sensitive dotfiles/directories (.git, .env, .ssh, .zshrc, etc.).
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		low := strings.ToLower(seg)
+		if blockedMCPPathSegments[low] || strings.HasPrefix(low, ".env.") {
+			return "", fmt.Errorf("writing to sensitive path segment %q is disallowed", seg)
+		}
+	}
+	return resolvedTarget, nil
+}
+
+func resolveDeepestAncestor(p string) (string, error) {
+	cur := p
+	var tail []string
+	for {
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				eval = filepath.Join(eval, tail[i])
+			}
+			return filepath.Clean(eval), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
 }

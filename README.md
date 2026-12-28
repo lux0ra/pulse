@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.3.0-18181b?style=flat-square" alt="Release: v1.3.0" />
+  <img src="https://img.shields.io/badge/release-v1.3.1-18181b?style=flat-square" alt="Release: v1.3.1" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-7%20AI%20Clients-18181b?style=flat-square" alt="MCP ready for 7 AI clients" />
 </p>
@@ -142,6 +142,7 @@ pulse spec gen openapi.json -o pulse.yaml   # Generate runnable YAML tests from 
 pulse import-har network.har -o pulse.yaml  # Turn Chrome DevTools HAR into clean secret-free YAML
 pulse import-postman api.postman_collection.json -o pulse.yaml  # Migrate from Postman in 1 command
 pulse run --junit report.xml                # Run pulse.yaml tests (1 line on pass, JUnit XML for CI)
+pulse watch https://api.example.com/status -n 5 -i 1s --until '$.state=ready'  # Live uncached polling + diffs
 pulse hook install claude                   # Redirect accidental agent curl calls to pulse
 pulse completion zsh                        # Shell completions (zsh, bash, fish)
 pulse stats                                 # See total tokens saved
@@ -163,8 +164,9 @@ Real measurements (`make bench`) comparing `curl` vs `pulse` CLI vs `pulse mcp` 
 | HTML 500 error page (~20 KB) | 6,324 tok | **70 tok** | **70 tok** | **−98.9%** |
 | OpenAPI spec (30 endpoints) | 6,598 tok | **167 tok** | **167 tok** | **−97.5%** |
 | 4 URLs at once (`pulse batch`) | 28,365 tok | **187 tok** | **151 tok** | **−99.5%** |
+| Realtime API monitoring (5× live, `Cache-Control: no-cache`) | 10,638 tok | **402 tok** | **524 tok** | **−96.2%** |
 | 5-step API test suite (`pulse run`, all pass) | 31,293 tok | **8 tok** | **8 tok** | **−100.0%** |
-| **All 14 scenarios combined** | **139,242 tok** | **2,268 tok** | **2,229 tok** | **−98.4%** |
+| **All 15 scenarios combined** | **149,880 tok** | **2,670 tok** | **2,753 tok** | **−98.2%** |
 
 ### 🤔 Why not just `curl | jq`?
 
@@ -177,7 +179,8 @@ Honest head-to-head comparison against best-case compact `curl | jq -c`:
 | JSON with 40 KB base64 + JWT | 13,989 tok | **115 tok** | **−99.2%** | `jq` dumps raw base64/JWT; Pulse folds + redacts |
 | HTML catalog (48 cards) | 12,830 tok | **231 tok** | **−98.2%** | `jq` can't parse HTML; `--dom` extracts selectors |
 | OpenAPI filter (`orders` routes) | 316 tok | **167 tok** | **−47.2%** | Compact route+schema map vs raw OpenAPI JSON |
-| **TOTAL (`curl \| jq` vs `pulse`)** | **27,550 tok** | **909 tok** | **−96.7%** | |
+| Realtime monitoring (5× live, `no-cache`) | 1,037 tok | **404 tok** | **−61.0%** | 5 live origin polls + exact per-tick diff |
+| **TOTAL (`curl \| jq` vs `pulse`)** | **28,587 tok** | **1,313 tok** | **−95.4%** | |
 
 - **Binary size:** `9.64 MB` (`8.20 MB` without TUI)
 - **Startup:** `~4.3 ms` (faster than `curl` at `4.9 ms`)

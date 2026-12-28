@@ -280,28 +280,32 @@ func (r *Redactor) snapshot() ([]secretEntry, int, *strings.Replacer) {
 	return cp, r.maxLen, r.replacer
 }
 
-// RedactString replaces all registered secret values in s in a single non-recursive pass.
+// RedactString replaces all registered secret values and known high-confidence token formats in s.
 func (r *Redactor) RedactString(s string) string {
-	if r == nil || s == "" {
+	if s == "" {
 		return s
 	}
-	_, _, repl := r.snapshot()
-	if repl == nil {
-		return s
+	if r != nil {
+		_, _, repl := r.snapshot()
+		if repl != nil {
+			s = repl.Replace(s)
+		}
 	}
-	return repl.Replace(s)
+	return RedactPatternsString(s)
 }
 
-// RedactBytes replaces all registered secret values in b in a single leftmost-longest non-recursive pass.
+// RedactBytes replaces all registered secret values and known high-confidence token formats in b.
 func (r *Redactor) RedactBytes(b []byte) []byte {
-	if r == nil || len(b) == 0 {
+	if len(b) == 0 {
 		return b
 	}
-	entries, _, _ := r.snapshot()
-	if len(entries) == 0 {
-		return b
+	if r != nil {
+		entries, _, _ := r.snapshot()
+		if len(entries) > 0 {
+			b = redactBytesSinglePass(b, entries)
+		}
 	}
-	return redactBytesSinglePass(b, entries)
+	return RedactPatternsBytes(b)
 }
 
 func redactBytesSinglePass(b []byte, entries []secretEntry) []byte {
@@ -499,13 +503,23 @@ func (rw *RedactingWriter) Write(p []byte) (int, error) {
 	}
 	entries, maxLen, _ := rw.redactor.snapshot()
 	if len(entries) == 0 || maxLen == 0 {
-		if len(rw.tail) > 0 {
-			if _, err := rw.dst.Write(rw.tail); err != nil {
+		const patternLookahead = 96
+		buf := make([]byte, 0, len(rw.tail)+len(p))
+		buf = append(buf, rw.tail...)
+		buf = append(buf, p...)
+		if len(buf) <= patternLookahead {
+			rw.tail = append(rw.tail[:0], buf...)
+			return len(p), nil
+		}
+		// Flush safe prefix after pattern redaction; hold last 96 bytes for cross-chunk tokens.
+		flush := RedactPatternsBytes(buf[:len(buf)-patternLookahead])
+		if len(flush) > 0 {
+			if _, err := rw.dst.Write(flush); err != nil {
 				return 0, err
 			}
-			rw.tail = nil
 		}
-		return rw.dst.Write(p)
+		rw.tail = append(rw.tail[:0], buf[len(buf)-patternLookahead:]...)
+		return len(p), nil
 	}
 
 	buf := make([]byte, 0, len(rw.tail)+len(p))
@@ -537,6 +551,7 @@ func (rw *RedactingWriter) Write(p []byte) (int, error) {
 		}
 	}
 	if len(out) > 0 {
+		out = RedactPatternsBytes(out)
 		if _, err := rw.dst.Write(out); err != nil {
 			return 0, err
 		}
@@ -593,6 +608,34 @@ func IsSensitiveHeader(name string) bool {
 		}
 	}
 	return false
+}
+
+// LoadProjectEnv loads ONLY project .env files from baseDir into the returned variable map
+// (used by MCP server by default so prompt-injected URLs cannot exfiltrate unrelated host os.Environ() vars).
+// Sensitive host os.Environ() values are still registered in redactor so they can never leak in outputs.
+func LoadProjectEnv(baseDir, envName string, redactor *Redactor) map[string]string {
+	vars := make(map[string]string)
+	files := []string{filepath.Join(baseDir, ".env")}
+	if envName != "" {
+		files = append(files, filepath.Join(baseDir, ".env."+envName))
+	}
+	files = append(files, filepath.Join(baseDir, ".env.local"))
+	for _, f := range files {
+		parseDotEnv(f, vars)
+	}
+	if redactor != nil {
+		for k, v := range vars {
+			if IsSensitiveKey(k) && !looksBenignEnvValue(v) {
+				redactor.Register(k, v)
+			}
+		}
+		for _, kv := range os.Environ() {
+			if k, v, ok := strings.Cut(kv, "="); ok && IsSensitiveKey(k) && !looksBenignEnvValue(v) {
+				redactor.Register(k, v)
+			}
+		}
+	}
+	return vars
 }
 
 // LoadEnv loads .env files from baseDir (if present) and overlays os.Environ().

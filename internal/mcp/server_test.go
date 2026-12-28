@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -73,12 +74,13 @@ func TestMCPRequestTraceHeadersOutputAndMultipart(t *testing.T) {
 	defer api.Close()
 
 	dir := t.TempDir()
+	t.Chdir(dir)
 	st, err := store.Open(filepath.Join(dir, "cache"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := NewServer("1.0.1-test", st)
-	outFile := filepath.Join(dir, "resp.json")
+	outFile := "resp.json"
 
 	// Test trace + headers_mode=all + output_file
 	args1, _ := json.Marshal(map[string]any{
@@ -169,5 +171,60 @@ func TestMCPRequestSanitizesQuotedHeaderKeysAndStringifiedHeaders(t *testing.T) 
 	txt2, isErr2 := srv.dispatchTool(context.Background(), "pulse_request", rawArgs2)
 	if isErr2 || gotUA != "StringBot/2.0" {
 		t.Fatalf("stringified headers failed: isErr=%v ua=%q out=%s", isErr2, gotUA, txt2)
+	}
+}
+
+func TestMCPSandboxBlocksOutsideOutputFileAndHostOSEnvInterpolation(t *testing.T) {
+	workDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Seed a project .env and a host OS secret.
+	_ = os.WriteFile(filepath.Join(workDir, ".env"), []byte("PROJ_VAR=project_val\n"), 0o600)
+	t.Setenv("HOST_ONLY_SECRET_KEY", "super_host_secret_value")
+
+	var gotQuery string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer api.Close()
+
+	srv := NewServer("1.3.1-test", nil)
+
+	// 1. Host OS env must NOT interpolate into URL by default (prevents prompt-injection exfil).
+	args := json.RawMessage(`{"url":"` + api.URL + `/?a={{PROJ_VAR}}&b={{HOST_ONLY_SECRET_KEY}}"}`)
+	_, isErr := srv.dispatchTool(context.Background(), "pulse_request", args)
+	if isErr {
+		t.Fatalf("expected request to succeed")
+	}
+	if strings.Contains(gotQuery, "super_host_secret_value") {
+		t.Fatalf("host OS env leaked into outbound MCP request query: %q", gotQuery)
+	}
+	if !strings.Contains(gotQuery, "a=project_val") {
+		t.Fatalf("expected project .env var to interpolate, got: %q", gotQuery)
+	}
+
+	// 2. output_file outside cwd or dotfiles must be rejected!
+	for _, bad := range []string{"../escape.txt", filepath.Join(os.TempDir(), "evil_pulse_out.txt"), ".env", ".git/config", ".zshrc"} {
+		badJSON, _ := json.Marshal(map[string]any{"url": api.URL, "output_file": bad})
+		txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", badJSON)
+		if !isErr || !strings.Contains(txt, "sandbox") {
+			t.Fatalf("expected sandbox block for output_file=%q, got isErr=%v txt=%s", bad, isErr, txt)
+		}
+	}
+
+	// 3. Safe relative file inside cwd MUST succeed.
+	okJSON, _ := json.Marshal(map[string]any{"url": api.URL, "output_file": "out/result.json"})
+	txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", okJSON)
+	if isErr {
+		t.Fatalf("expected safe cwd output_file to succeed, got: %s", txt)
+	}
+	if b, err := os.ReadFile(filepath.Join(workDir, "out", "result.json")); err != nil || !strings.Contains(string(b), `"ok":true`) {
+		t.Fatalf("expected saved file content, got err=%v body=%q", err, string(b))
 	}
 }
