@@ -144,3 +144,30 @@ func TestAuditMCPNilStoreAndOptionalArgumentsAndJSONRPC(t *testing.T) {
 		t.Fatalf("expected -32600 for missing jsonrpc 2.0, got: %s", lines[2])
 	}
 }
+
+func TestMCPRequestSanitizesQuotedHeaderKeysAndStringifiedHeaders(t *testing.T) {
+	var gotUA, gotCustom string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotCustom = r.Header.Get("X-Test")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer api.Close()
+
+	srv := NewServer("1.2.2-test", nil)
+
+	// 1. Header key with accidental extra quotes ("\"User-Agent\"") and trailing colon ("X-Test:")
+	rawArgs := json.RawMessage(`{"url":"` + api.URL + `","headers":{"\"User-Agent\"":"PulseBot/1.0","X-Test:":"yes"}}`)
+	txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", rawArgs)
+	if isErr || gotUA != "PulseBot/1.0" || gotCustom != "yes" {
+		t.Fatalf("quoted header key failed: isErr=%v ua=%q custom=%q out=%s", isErr, gotUA, gotCustom, txt)
+	}
+
+	// 2. Stringified JSON headers map
+	rawArgs2 := json.RawMessage(`{"url":"` + api.URL + `","headers":"{\"User-Agent\":\"StringBot/2.0\"}"}`)
+	txt2, isErr2 := srv.dispatchTool(context.Background(), "pulse_request", rawArgs2)
+	if isErr2 || gotUA != "StringBot/2.0" {
+		t.Fatalf("stringified headers failed: isErr=%v ua=%q out=%s", isErr2, gotUA, txt2)
+	}
+}

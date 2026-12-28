@@ -222,15 +222,64 @@ func (s *Server) handleToolCall(ctx context.Context, req rpcRequest) rpcResponse
 	}
 }
 
+type flexibleStringMap map[string]string
+
+// UnmarshalJSON accepts either a JSON object (with string or scalar values) or a JSON-encoded
+// object string (common LLM tool-call quirk) and normalizes keys.
+func (m *flexibleStringMap) UnmarshalJSON(data []byte) error {
+	trim := bytes.TrimSpace(data)
+	if len(trim) == 0 || bytes.Equal(trim, []byte("null")) {
+		return nil
+	}
+	// Handle stringified JSON object: "{\"User-Agent\":\"...\"}"
+	if trim[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trim, &s); err != nil {
+			return err
+		}
+		trim = bytes.TrimSpace([]byte(s))
+		if len(trim) == 0 {
+			return nil
+		}
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(trim, &raw); err != nil {
+		return err
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if v == nil {
+			continue
+		}
+		if sv, ok := v.(string); ok {
+			out[k] = sv
+		} else {
+			out[k] = fmt.Sprint(v)
+		}
+	}
+	*m = out
+	return nil
+}
+
+// cleanHeaderKey strips accidental whitespace, surrounding quotes (e.g. "\"User-Agent\""), and trailing ':'.
+func cleanHeaderKey(k string) string {
+	k = strings.TrimSpace(k)
+	for len(k) >= 2 && ((k[0] == '"' && k[len(k)-1] == '"') || (k[0] == '\'' && k[len(k)-1] == '\'')) {
+		k = strings.TrimSpace(k[1 : len(k)-1])
+	}
+	k = strings.TrimRight(k, ":")
+	return strings.TrimSpace(k)
+}
+
 func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
 	switch name {
 	case "pulse_request":
 		var a struct {
 			Method          string            `json:"method"`
 			URL             string            `json:"url"`
-			Headers         map[string]string `json:"headers"`
+			Headers         flexibleStringMap `json:"headers"`
 			Body            string            `json:"body"`
-			Form            map[string]string `json:"form"`
+			Form            flexibleStringMap `json:"form"`
 			Pick            string            `json:"pick"`
 			Schema          bool              `json:"schema"`
 			DOM             bool              `json:"dom"`
@@ -261,7 +310,11 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		red := security.NewRedactor()
 		vars := security.LoadEnv(".", "", red)
 		hdrs := make(http.Header)
-		for k, v := range a.Headers {
+		for rawK, v := range a.Headers {
+			k := cleanHeaderKey(rawK)
+			if k == "" {
+				continue
+			}
 			exp := collection.Interpolate(v, vars)
 			hdrs.Set(k, exp)
 			if security.IsSensitiveHeader(k) {

@@ -232,3 +232,17 @@ func TestAuditShrinkRegressions(t *testing.T) {
 		t.Fatalf("missing expected diffs:\n%s", joined)
 	}
 }
+
+func TestGrepStreamCentersWindowAndFindsMultipleMatchesOnMinifiedLine(t *testing.T) {
+	minifiedHead := "<head>" + strings.Repeat(`<link rel="preload" href="/asset.js">`, 40) +
+		`<meta name="robots" content="index,follow">` +
+		strings.Repeat(`<script src="/chunk.js"></script>`, 40) +
+		`<meta name="robots-extra" content="noindex"></head>`
+	matches, total := GrepStream(strings.NewReader(minifiedHead), "robots", 10)
+	if total != 2 || len(matches) != 2 {
+		t.Fatalf("expected 2 matches on single minified line, got total=%d matches=%v", total, matches)
+	}
+	if !strings.Contains(matches[0], `content="index,follow"`) || !strings.Contains(matches[1], `content="noindex"`) {
+		t.Fatalf("expected ±80 char centered windows around each match, got: %v", matches)
+	}
+}

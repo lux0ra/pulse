@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.2 — 2026-12-28
+
+- **MCP `pulse_request` header resilience:** normalize header keys with accidental extra quotes or trailing colons (e.g. `"\"User-Agent\""` → `User-Agent`) and accept stringified JSON `headers`/`form` objects from LLM tool callers.
+- **Improved `grep` on minified single-line HTML/JSON (`GrepStream`):** find **all** matches on a single minified line (not just the first) and render a ±80-char context window centered directly around each match, with Unicode case-folding offset safety.
+
 ## v1.2.1 — 2026-12-27
 
 - **Fix Windows cache re-redaction (`store.ReRedactBody`):** close the source `.body` handle before `os.Rename(tmpPath, bodyPath)` so Windows does not reject the atomic replacement with `Access is denied`; guard POSIX `0600` mode check in `store_test.go` on Windows.

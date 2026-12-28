@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -244,6 +243,31 @@ func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
 		overlap = 128
 	}
 
+	emitLineMatches := func(lineStr string, ln int, maxEnd int) {
+		lowerLine := strings.ToLower(lineStr)
+		// If Unicode case folding changed byte length (e.g. U+0130), slice from lowerLine so offsets always align.
+		src := lineStr
+		if len(lowerLine) != len(lineStr) {
+			src = lowerLine
+		}
+		pos := 0
+		for pos <= len(lowerLine) {
+			idx := strings.Index(lowerLine[pos:], lowerPat)
+			if idx < 0 {
+				break
+			}
+			absIdx := pos + idx
+			if maxEnd >= 0 && absIdx >= maxEnd {
+				break
+			}
+			total++
+			if len(matches) < maxMatches {
+				matches = append(matches, fmt.Sprintf("L%d: %s", ln, formatGrepSnippet(src, absIdx, patLen)))
+			}
+			pos = absIdx + patLen
+		}
+	}
+
 	var carry []byte
 	buf := make([]byte, chunkSize)
 	for {
@@ -264,46 +288,26 @@ func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
 					data = nil
 				}
 
-				combined := append(carry, seg...)
+				combined := make([]byte, 0, len(carry)+len(seg))
+				combined = append(combined, carry...)
+				combined = append(combined, seg...)
 				carry = nil
 
 				if endedLine {
 					lineStr := strings.TrimRight(string(combined), "\r")
-					if idx := strings.Index(strings.ToLower(lineStr), lowerPat); idx >= 0 {
-						total++
-						if len(matches) < maxMatches {
-							matches = append(matches, fmt.Sprintf("L%d: %s", lineNum, formatGrepSnippet(lineStr, idx, patLen)))
-						}
-					}
+					emitLineMatches(lineStr, lineNum, -1)
 					lineNum++
 				} else {
 					// Partial very long line: search complete chunks while keeping overlap for boundary matches.
 					if len(combined) > chunkSize {
-						searchArea := string(combined)
-						lowerArea := strings.ToLower(searchArea)
-						pos := 0
-						for {
-							idx := strings.Index(lowerArea[pos:], lowerPat)
-							if idx < 0 {
-								break
-							}
-							absIdx := pos + idx
-							// Only emit matches that won't be re-found in the carried tail.
-							if absIdx < len(combined)-overlap {
-								total++
-								if len(matches) < maxMatches {
-									matches = append(matches, fmt.Sprintf("L%d: %s", lineNum, formatGrepSnippet(searchArea, absIdx, patLen)))
-								}
-							}
-							pos = absIdx + patLen
-						}
+						emitLineMatches(string(combined), lineNum, len(combined)-overlap)
 						tailStart := len(combined) - overlap
 						if tailStart < 0 {
 							tailStart = 0
 						}
-						carry = append(carry[:0], combined[tailStart:]...)
+						carry = append([]byte(nil), combined[tailStart:]...)
 					} else {
-						carry = append(carry[:0], combined...)
+						carry = combined
 					}
 				}
 			}
@@ -311,15 +315,7 @@ func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
 		if err != nil {
 			if len(carry) > 0 {
 				lineStr := strings.TrimRight(string(carry), "\r")
-				if idx := strings.Index(strings.ToLower(lineStr), lowerPat); idx >= 0 {
-					total++
-					if len(matches) < maxMatches {
-						matches = append(matches, fmt.Sprintf("L%d: %s", lineNum, formatGrepSnippet(lineStr, idx, patLen)))
-					}
-				}
-			}
-			if errors.Is(err, io.EOF) {
-				break
+				emitLineMatches(lineStr, lineNum, -1)
 			}
 			break
 		}
@@ -332,16 +328,15 @@ func formatGrepSnippet(line string, matchIdx, patLen int) string {
 	if len(trimmed) <= 200 {
 		return trimmed
 	}
-	// Center snippet around matchIdx so huge minified JSON lines still show the match!
-	start := matchIdx - 70
+	// Center a ±80-byte window around matchIdx so minified lines (e.g. single-line <head>) always show the match!
+	start := matchIdx - 80
 	if start < 0 {
 		start = 0
 	}
-	// Advance start to valid UTF-8 boundary.
 	for start < len(line) && (line[start]&0xC0) == 0x80 {
 		start++
 	}
-	end := matchIdx + patLen + 110
+	end := matchIdx + patLen + 80
 	if end > len(line) {
 		end = len(line)
 	}
