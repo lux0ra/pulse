@@ -487,6 +487,8 @@ type RedactingWriter struct {
 	dst      io.Writer
 	redactor *Redactor
 	tail     []byte
+	scratch  []byte // reused across writes to eliminate per-chunk allocations on large streams
+	outBuf   []byte
 }
 
 // NewRedactingWriter creates a streaming redacting writer. Call Close() to flush the final tail.
@@ -504,59 +506,57 @@ func (rw *RedactingWriter) Write(p []byte) (int, error) {
 	entries, maxLen, _ := rw.redactor.snapshot()
 	if len(entries) == 0 || maxLen == 0 {
 		const patternLookahead = 96
-		buf := make([]byte, 0, len(rw.tail)+len(p))
-		buf = append(buf, rw.tail...)
-		buf = append(buf, p...)
-		if len(buf) <= patternLookahead {
-			rw.tail = append(rw.tail[:0], buf...)
+		rw.scratch = append(rw.scratch[:0], rw.tail...)
+		rw.scratch = append(rw.scratch, p...)
+		if len(rw.scratch) <= patternLookahead {
+			rw.tail = append(rw.tail[:0], rw.scratch...)
 			return len(p), nil
 		}
-		// Flush safe prefix after pattern redaction; hold last 96 bytes for cross-chunk tokens.
-		flush := RedactPatternsBytes(buf[:len(buf)-patternLookahead])
+		cut := len(rw.scratch) - patternLookahead
+		flush := RedactPatternsBytes(rw.scratch[:cut])
 		if len(flush) > 0 {
 			if _, err := rw.dst.Write(flush); err != nil {
 				return 0, err
 			}
 		}
-		rw.tail = append(rw.tail[:0], buf[len(buf)-patternLookahead:]...)
+		rw.tail = append(rw.tail[:0], rw.scratch[cut:]...)
 		return len(p), nil
 	}
 
-	buf := make([]byte, 0, len(rw.tail)+len(p))
-	buf = append(buf, rw.tail...)
-	buf = append(buf, p...)
+	rw.scratch = append(rw.scratch[:0], rw.tail...)
+	rw.scratch = append(rw.scratch, p...)
 
 	// Only process indices where full maxLen lookahead is available, so prefix-overlapping
 	// secrets spanning chunk boundaries can never leak suffixes or get partially mangled.
-	if len(buf) < maxLen {
-		rw.tail = append(rw.tail[:0], buf...)
+	if len(rw.scratch) < maxLen {
+		rw.tail = append(rw.tail[:0], rw.scratch...)
 		return len(p), nil
 	}
 
-	var out []byte
+	rw.outBuf = rw.outBuf[:0]
 	i := 0
-	for len(buf)-i >= maxLen {
+	for len(rw.scratch)-i >= maxLen {
 		matched := false
 		for _, e := range entries {
-			if bytes.Equal(buf[i:i+len(e.valB)], e.valB) {
-				out = append(out, e.replB...)
+			if bytes.Equal(rw.scratch[i:i+len(e.valB)], e.valB) {
+				rw.outBuf = append(rw.outBuf, e.replB...)
 				i += len(e.valB)
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			out = append(out, buf[i])
+			rw.outBuf = append(rw.outBuf, rw.scratch[i])
 			i++
 		}
 	}
-	if len(out) > 0 {
-		out = RedactPatternsBytes(out)
-		if _, err := rw.dst.Write(out); err != nil {
+	if len(rw.outBuf) > 0 {
+		flushed := RedactPatternsBytes(rw.outBuf)
+		if _, err := rw.dst.Write(flushed); err != nil {
 			return 0, err
 		}
 	}
-	rw.tail = append(rw.tail[:0], buf[i:]...)
+	rw.tail = append(rw.tail[:0], rw.scratch[i:]...)
 	return len(p), nil
 }
 

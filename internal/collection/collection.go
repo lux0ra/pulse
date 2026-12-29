@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -204,15 +205,26 @@ func (c *Collection) BuildVars(baseDir, envName string, overrides map[string]str
 	return vars, envName
 }
 
-var varRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}|\$\{([A-Za-z0-9_.-]+)\}`)
+var (
+	varReOnce sync.Once
+	varRe     *regexp.Regexp
+)
+
+func getVarRe() *regexp.Regexp {
+	varReOnce.Do(func() {
+		varRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}|\$\{([A-Za-z0-9_.-]+)\}`)
+	})
+	return varRe
+}
 
 // Interpolate expands {{var}} and ${var} placeholders using vars.
 func Interpolate(s string, vars map[string]string) string {
 	if s == "" || (!strings.Contains(s, "{{") && !strings.Contains(s, "${")) {
 		return s
 	}
-	return varRe.ReplaceAllStringFunc(s, func(match string) string {
-		sub := varRe.FindStringSubmatch(match)
+	re := getVarRe()
+	return re.ReplaceAllStringFunc(s, func(match string) string {
+		sub := re.FindStringSubmatch(match)
 		key := sub[1]
 		if key == "" {
 			key = sub[2]

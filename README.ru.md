@@ -24,16 +24,16 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.3.1-18181b?style=flat-square" alt="Release: v1.3.1" />
+  <img src="https://img.shields.io/badge/release-v1.4.0-18181b?style=flat-square" alt="Release: v1.4.0" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-7%20AI%20Clients-18181b?style=flat-square" alt="MCP готов для 7 ИИ-клиентов" />
 </p>
 
 <table align="center">
   <tr>
-    <th align="center"><code>−98.4%</code> к <code>curl</code></th>
-    <th align="center"><code>−96.7%</code> к <code>curl | jq</code></th>
-    <th align="center"><code>9.6 МБ</code> · <code>4 мс</code> старт</th>
+    <th align="center"><code>−98.2%</code> к <code>curl</code></th>
+    <th align="center"><code>−95.4%</code> к <code>curl | jq</code></th>
+    <th align="center"><code>9.8 МБ</code> · <code>4 мс</code> старт</th>
   </tr>
   <tr>
     <td align="center">В 60× меньше контекста для ИИ</td>
@@ -142,6 +142,11 @@ pulse spec gen openapi.json -o pulse.yaml   # Сгенерировать гот�
 pulse import-har network.har -o pulse.yaml  # Превратить HAR из DevTools в чистый YAML без секретов
 pulse import-postman api.postman_collection.json -o pulse.yaml  # Переезд с Postman за 1 команду
 pulse run --junit report.xml                # Прогнать API-тесты (1 строка при успехе + JUnit XML)
+pulse inspect @last --pick '.items[status=active,price<=50].{id,name}'  # Фильтрация массивов офлайн (как jq select)
+pulse -I https://example.com                # Быстрый HEAD + все заголовки (как curl -I)
+pulse dns github.com @1.1.1.1               # Компактный DNS-запрос (A/AAAA/CNAME/MX/NS/TXT)
+pulse get --resolve api.prod.com:443:127.0.0.1 https://api.prod.com/health  # Подмена IP с сохранением TLS SNI
+pulse get --status-only https://api.example.com/health  # Только `200` для bash-скриптов
 pulse watch https://api.example.com/status -n 5 -i 1s --until '$.state=ready'  # Живой мониторинг без кэша + diff
 pulse hook install claude                   # Перехватывать случайный curl агента -> pulse
 pulse completion zsh                        # Автодополнение (zsh, bash, fish)

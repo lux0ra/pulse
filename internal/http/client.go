@@ -79,7 +79,12 @@ type Request struct {
 	BasicAuth       string // "user:pass"
 	Timeout         time.Duration
 	FollowRedirects bool
+	MaxRedirects    int // 0 -> default 10 when FollowRedirects is true
 	Insecure        bool
+	ForceHTTP1      bool
+	IPVersion       int               // 0=auto, 4=IPv4 only, 6=IPv6 only
+	DNSServer       string            // custom DNS server (e.g. 1.1.1.1 or 8.8.8.8:53)
+	Resolve         map[string]string // host:port -> ip:port overrides (--resolve)
 	CertFile        string
 	KeyFile         string
 	CACertFile      string
@@ -248,9 +253,13 @@ func (c *Client) Do(
 			return http.ErrUseLastResponse
 		}
 	} else {
+		maxRedirs := req.MaxRedirects
+		if maxRedirs <= 0 {
+			maxRedirs = 10
+		}
 		hc.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
+			if len(via) >= maxRedirs {
+				return fmt.Errorf("stopped after %d redirects", maxRedirs)
 			}
 			orig := via[0]
 			prev := via[len(via)-1]
@@ -426,6 +435,12 @@ func (c *Client) doOnce(
 		if strings.EqualFold(k, "Host") {
 			if len(vals) > 0 && vals[0] != "" {
 				httpReq.Host = vals[0]
+			}
+			continue
+		}
+		if strings.EqualFold(k, "Accept-Encoding") {
+			if len(vals) > 0 {
+				httpReq.Header.Set("Accept-Encoding", SanitizeAcceptEncoding(strings.Join(vals, ", ")))
 			}
 			continue
 		}
@@ -685,11 +700,17 @@ func isRetryableError(err error) bool {
 }
 
 func (c *Client) buildTransport(req Request) (*http.Transport, error) {
-	needClone := req.Insecure || req.CertFile != "" || req.CACertFile != "" || req.ProxyURL != "" || req.UnixSocket != ""
+	needClone := req.Insecure || req.CertFile != "" || req.CACertFile != "" || req.ProxyURL != "" ||
+		req.UnixSocket != "" || req.ForceHTTP1 || req.IPVersion != 0 || req.DNSServer != "" || len(req.Resolve) > 0
 	if !needClone {
 		return c.transport, nil
 	}
 	tr := c.transport.Clone()
+
+	if req.ForceHTTP1 {
+		tr.ForceAttemptHTTP2 = false
+		tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	}
 
 	if req.ProxyURL != "" {
 		pu, err := url.Parse(req.ProxyURL)
@@ -708,6 +729,29 @@ func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "unix", sock)
 		}
 		tr.ForceAttemptHTTP2 = false
+	} else if req.IPVersion != 0 || req.DNSServer != "" || len(req.Resolve) > 0 {
+		dialer := &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Resolver:  BuildResolver(req.DNSServer),
+		}
+		resolveMap := req.Resolve
+		ipVer := req.IPVersion
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if len(resolveMap) > 0 {
+				if h, p, err := net.SplitHostPort(addr); err == nil {
+					if override, ok := resolveMap[net.JoinHostPort(strings.ToLower(h), p)]; ok {
+						addr = override
+					}
+				}
+			}
+			if ipVer == 4 {
+				network = "tcp4"
+			} else if ipVer == 6 {
+				network = "tcp6"
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
 	}
 
 	if req.Insecure || req.CertFile != "" || req.CACertFile != "" {

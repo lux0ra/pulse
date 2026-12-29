@@ -25,7 +25,7 @@ _pulse_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="get post put patch delete head options inspect diff run spec gql ws load watch batch from-curl import-postman import-har mcp hook history cache stats update completion tui help version"
+  cmds="get post put patch delete head options inspect diff run spec gql ws load watch dns batch from-curl import-postman import-har mcp hook history cache stats update completion tui help version"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds} --help --help-agent --version" -- "${cur}") )
@@ -63,7 +63,7 @@ _pulse_completions() {
       COMPREPLY=( $(compgen -W "@last @prev --pick --grep --schema --dom --raw --pretty -o --output --headers --as-curl --max-tokens --json" -- "${cur}") )
       ;;
     get|post|put|patch|delete|head|options)
-      COMPREPLY=( $(compgen -W "-H -q -d -j -F -u -o -b -c -f -k -v --header --query --data --json-body --form --pick --schema --dom --diff --headers --max-tokens --paginate --retry --snapshot --update-snapshot --trace --no-cache --json" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "-H -q -d -j -F -u -o -b -c -f -k -v -I -4 -6 --header --query --data --json-body --form --pick --schema --dom --diff --headers --max-tokens --paginate --retry --snapshot --update-snapshot --resolve --dns-server --http1.1 --max-redirs --raw-body --status-only --trace --no-cache --json" -- "${cur}") )
       ;;
   esac
 }
@@ -90,6 +90,7 @@ _pulse() {
     'ws:Send/receive WebSocket frames'
     'load:Concurrent latency and RPS load check'
     'watch:Live uncached API polling with per-tick diffs'
+    'dns:Compact DNS lookup (A/AAAA/CNAME/MX/NS/TXT)'
     'batch:Run multiple requests in parallel'
     'from-curl:Convert or execute curl command'
     'import-postman:Convert Postman v2.x collection to YAML'
@@ -151,7 +152,7 @@ compdef _pulse pulse
 
 const fishCompletionScript = `# fish completion for pulse
 # Save to ~/.config/fish/completions/pulse.fish: pulse completion fish > ~/.config/fish/completions/pulse.fish
-set -l pulse_cmds get post put patch delete head options inspect diff run spec gql ws load watch batch from-curl import-postman import-har mcp hook history cache stats update completion tui
+set -l pulse_cmds get post put patch delete head options inspect diff run spec gql ws load watch dns batch from-curl import-postman import-har mcp hook history cache stats update completion tui
 
 complete -c pulse -f
 complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "get" -d "Send HTTP GET request"
@@ -167,6 +168,7 @@ complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "gql" -d "
 complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "ws" -d "WebSocket client"
 complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "load" -d "Load / RPS benchmark"
 complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "watch" -d "Live uncached API polling with diffs"
+complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "dns" -d "Compact DNS lookup"
 complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "batch" -d "Parallel requests"
 complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "from-curl" -d "Convert/run curl command"
 complete -c pulse -n "not __fish_seen_subcommand_from $pulse_cmds" -a "import-postman" -d "Convert Postman JSON to YAML"

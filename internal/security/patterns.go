@@ -4,89 +4,101 @@ import (
 	"bytes"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 type tokenPattern struct {
-	prefix string
-	re     *regexp.Regexp
-	repl   string
+	prefixes  []string
+	prefixesB [][]byte
+	expr      string
+	repl      string
+	replB     []byte
+	once      sync.Once
+	re        *regexp.Regexp
 }
 
-var secretTokenPatterns = []tokenPattern{
+func (p *tokenPattern) compiled() *regexp.Regexp {
+	p.once.Do(func() {
+		p.re = regexp.MustCompile(p.expr)
+	})
+	return p.re
+}
+
+func (p *tokenPattern) hasPrefixString(s string) bool {
+	for _, pre := range p.prefixes {
+		if strings.Contains(s, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *tokenPattern) hasPrefixBytes(b []byte) bool {
+	for _, pre := range p.prefixesB {
+		if bytes.Contains(b, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// Lazy-compiled secret token patterns: zero regex compilation cost at CLI startup!
+var secretTokenPatterns = []*tokenPattern{
 	{
-		prefix: "PRIVATE KEY-----",
-		re:     regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
-		repl:   "[REDACTED:PRIVATE_KEY]",
+		prefixes:  []string{"PRIVATE KEY-----"},
+		prefixesB: [][]byte{[]byte("PRIVATE KEY-----")},
+		expr:      `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`,
+		repl:      "[REDACTED:PRIVATE_KEY]",
+		replB:     []byte("[REDACTED:PRIVATE_KEY]"),
 	},
 	{
-		prefix: "github_pat_",
-		re:     regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
-		repl:   "[REDACTED:GITHUB_TOKEN]",
+		prefixes:  []string{"github_pat_"},
+		prefixesB: [][]byte{[]byte("github_pat_")},
+		expr:      `\bgithub_pat_[A-Za-z0-9_]{20,}\b`,
+		repl:      "[REDACTED:GITHUB_TOKEN]",
+		replB:     []byte("[REDACTED:GITHUB_TOKEN]"),
 	},
 	{
-		prefix: "ghp_",
-		re:     regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`),
-		repl:   "[REDACTED:GITHUB_TOKEN]",
+		prefixes:  []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"},
+		prefixesB: [][]byte{[]byte("ghp_"), []byte("gho_"), []byte("ghu_"), []byte("ghs_"), []byte("ghr_")},
+		expr:      `\bgh[pousr]_[A-Za-z0-9]{20,}\b`,
+		repl:      "[REDACTED:GITHUB_TOKEN]",
+		replB:     []byte("[REDACTED:GITHUB_TOKEN]"),
 	},
 	{
-		prefix: "gho_",
-		re:     regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`),
-		repl:   "[REDACTED:GITHUB_TOKEN]",
+		prefixes:  []string{"AKIA", "ASIA"},
+		prefixesB: [][]byte{[]byte("AKIA"), []byte("ASIA")},
+		expr:      `\bA(?:KIA|SIA)[0-9A-Z]{16}\b`,
+		repl:      "[REDACTED:AWS_KEY]",
+		replB:     []byte("[REDACTED:AWS_KEY]"),
 	},
 	{
-		prefix: "ghu_",
-		re:     regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`),
-		repl:   "[REDACTED:GITHUB_TOKEN]",
+		prefixes:  []string{"AIza"},
+		prefixesB: [][]byte{[]byte("AIza")},
+		expr:      `\bAIza[0-9A-Za-z_-]{35}\b`,
+		repl:      "[REDACTED:GOOGLE_KEY]",
+		replB:     []byte("[REDACTED:GOOGLE_KEY]"),
 	},
 	{
-		prefix: "ghs_",
-		re:     regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`),
-		repl:   "[REDACTED:GITHUB_TOKEN]",
+		prefixes:  []string{"xox"},
+		prefixesB: [][]byte{[]byte("xox")},
+		expr:      `\bxox[baprs]-[0-9A-Za-z-]{10,}\b`,
+		repl:      "[REDACTED:SLACK_TOKEN]",
+		replB:     []byte("[REDACTED:SLACK_TOKEN]"),
 	},
 	{
-		prefix: "ghr_",
-		re:     regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{20,}\b`),
-		repl:   "[REDACTED:GITHUB_TOKEN]",
+		prefixes:  []string{"sk_live_", "sk_test_", "rk_live_"},
+		prefixesB: [][]byte{[]byte("sk_live_"), []byte("sk_test_"), []byte("rk_live_")},
+		expr:      `\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}\b`,
+		repl:      "[REDACTED:API_KEY]",
+		replB:     []byte("[REDACTED:API_KEY]"),
 	},
 	{
-		prefix: "AKIA",
-		re:     regexp.MustCompile(`\bA(?:KIA|SIA)[0-9A-Z]{16}\b`),
-		repl:   "[REDACTED:AWS_KEY]",
-	},
-	{
-		prefix: "ASIA",
-		re:     regexp.MustCompile(`\bA(?:KIA|SIA)[0-9A-Z]{16}\b`),
-		repl:   "[REDACTED:AWS_KEY]",
-	},
-	{
-		prefix: "AIza",
-		re:     regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
-		repl:   "[REDACTED:GOOGLE_KEY]",
-	},
-	{
-		prefix: "xox",
-		re:     regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
-		repl:   "[REDACTED:SLACK_TOKEN]",
-	},
-	{
-		prefix: "sk_live_",
-		re:     regexp.MustCompile(`\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}\b`),
-		repl:   "[REDACTED:API_KEY]",
-	},
-	{
-		prefix: "sk_test_",
-		re:     regexp.MustCompile(`\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}\b`),
-		repl:   "[REDACTED:API_KEY]",
-	},
-	{
-		prefix: "rk_live_",
-		re:     regexp.MustCompile(`\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}\b`),
-		repl:   "[REDACTED:API_KEY]",
-	},
-	{
-		prefix: "sk-",
-		re:     regexp.MustCompile(`\bsk-(?:proj-|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b`),
-		repl:   "[REDACTED:API_KEY]",
+		prefixes:  []string{"sk-"},
+		prefixesB: [][]byte{[]byte("sk-")},
+		expr:      `\bsk-(?:proj-|ant-api\d*-)?[A-Za-z0-9_-]{20,}\b`,
+		repl:      "[REDACTED:API_KEY]",
+		replB:     []byte("[REDACTED:API_KEY]"),
 	},
 }
 
@@ -97,22 +109,22 @@ func RedactPatternsString(s string) string {
 		return s
 	}
 	for _, p := range secretTokenPatterns {
-		if strings.Contains(s, p.prefix) {
-			s = p.re.ReplaceAllString(s, p.repl)
+		if p.hasPrefixString(s) {
+			s = p.compiled().ReplaceAllString(s, p.repl)
 		}
 	}
 	return s
 }
 
 // RedactPatternsBytes masks well-known high-confidence secret token formats in a byte slice.
-// Fast zero-allocation path when no token prefix is present.
+// Zero-allocation fast path when no token prefix is present.
 func RedactPatternsBytes(b []byte) []byte {
 	if len(b) < 16 {
 		return b
 	}
 	for _, p := range secretTokenPatterns {
-		if bytes.Contains(b, []byte(p.prefix)) {
-			b = p.re.ReplaceAll(b, []byte(p.repl))
+		if p.hasPrefixBytes(b) {
+			b = p.compiled().ReplaceAll(b, p.replB)
 		}
 	}
 	return b

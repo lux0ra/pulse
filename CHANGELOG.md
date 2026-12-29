@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.4.0 — 2026-12-29
+
+Full `curl` networking parity, offline `jq`-style array filtering, XML/CSV shrinking, and startup/streaming optimizations (0 new dependencies, 9.87 MB binary, 4.20 ms startup — faster than `curl`).
+
+### New Features
+- **`jq`-style array filtering in `--pick` (`internal/shrink/json.go`):** filter arrays by field values including nested paths and numeric/substring operators (`=`, `==`, `!=`, `>`, `>=`, `<`, `<=`, `~=`), e.g. `.data[type=sell,user.status=ingame,platinum<=50].{platinum,user.ingameName}`.
+- **DNS control & `curl` networking flags (`internal/http/dns.go`):**
+  - `--resolve host:port:ip` (repeatable, supports IPv6, preserves TLS SNI and `Host` header)
+  - `--dns-server <ip[:port]>` (custom resolver via pure-Go `net.Resolver`)
+  - `-4`/`--ipv4`, `-6`/`--ipv6`, `--http1.1`, `--max-redirs <N>`
+  - `pulse dns <domain> [@1.1.1.1]` — compact 4–6 line DNS lookup (`A`, `AAAA`, `CNAME`, `MX`, `NS`, `TXT`)
+  - Automatic `Accept-Encoding` sanitization (strips unsupported `br`/`zstd` tokens from DevTools-copied headers so servers send decodable `gzip`/`deflate`).
+- **Script & pipe-friendly flags (`cmd/pulse/main.go`):**
+  - `pulse -I <url>` / `--head` shorthand for `HEAD --headers all`
+  - `--raw-body` / `--body-only` (in `get` and `inspect`) for clean raw stdout piping without headers or `<untrusted-body>` wrappers
+  - `--status-only` to print only the numeric HTTP status code (`200`).
+- **Streaming `XML` / `RSS` / `Sitemap` & `CSV` shrinkers (`internal/shrink/xml_csv.go`):** collapses large CSV/TSV files to row/col counts + aligned 4-row sample table and folds repeated XML sibling elements (`item[x50]`) via Go stdlib `encoding/csv` and `encoding/xml`.
+
+### Performance Optimizations
+- **Zero regex compilation at startup:** converted all 18 package-level `regexp.MustCompile` calls (`internal/security/patterns.go`, `collection`, `update`, `postman`) to lazy `sync.Once` + pre-encoded byte prefixes (0 regexes compiled until actually needed).
+- **Zero per-chunk slice allocations in `RedactingWriter`:** reused internal scratch/output buffers across streaming writes.
+- **MCP `.env` caching:** cached project `.env`/`.env.local` and host secret registration by mtime in `internal/mcp/server.go`.
+
 ## v1.3.1 — 2026-12-29
 
 - **Offline file export & pretty-print in `pulse inspect`:** added `-o` / `--output <file>` and `--pretty` so `pulse inspect @last -o orders.json` and `pulse inspect @last --pick data -o data.json --pretty` export clean raw or picked JSON directly from the local cache without re-fetching, token truncation, or `<untrusted-body>` wrappers.

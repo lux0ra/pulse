@@ -36,7 +36,7 @@ import (
 )
 
 var (
-	version = "1.3.1"
+	version = "1.4.0"
 	commit  = "local"
 )
 
@@ -55,6 +55,10 @@ func run(args []string) int {
 		}
 		fmt.Fprintln(os.Stderr, agent.HelpAgent())
 		return agent.ExitUsage
+	}
+
+	if args[0] == "-I" || args[0] == "--head" {
+		return cmdRequest(http.MethodHead, append([]string{"--headers", "all"}, args[1:]...))
 	}
 
 	cmd := strings.ToLower(args[0])
@@ -98,6 +102,8 @@ func run(args []string) int {
 		return cmdLoad(args[1:])
 	case "watch", "poll":
 		return cmdWatch(args[1:])
+	case "dns", "dig":
+		return cmdDNS(args[1:])
 	case "from-curl":
 		return cmdFromCurl(args[1:])
 	case "import-postman", "from-postman":
@@ -271,7 +277,12 @@ func cmdRequest(defaultMethod string, args []string) int {
 		updateSnapshot bool
 		timeout        = httpclient.DefaultTimeout
 		follow         = true
+		maxRedirs      = 0
 		insecure       = false
+		forceHTTP1     = false
+		ipVersion      = 0
+		dnsServer      = ""
+		resolveMap     = make(map[string]string)
 		maxTokens      = 400
 		headerMode     = shrink.HeadersSignal
 		schemaOnly     = false
@@ -279,6 +290,8 @@ func cmdRequest(defaultMethod string, args []string) int {
 		pickExpr       = ""
 		diffRef        = ""
 		rawOut         = false
+		rawBodyOnly    = false
+		statusOnly     = false
 		traceOut       = false
 		jsonOut        = false
 		failHTTP       = false
@@ -511,6 +524,49 @@ func cmdRequest(defaultMethod string, args []string) int {
 			}
 		case a == "--raw":
 			rawOut = true
+		case a == "--raw-body" || a == "--body-only":
+			rawBodyOnly = true
+		case a == "--status-only":
+			statusOnly = true
+		case a == "-I" || a == "--head":
+			method = http.MethodHead
+			headerMode = shrink.HeadersAll
+		case a == "-4" || a == "--ipv4":
+			ipVersion = 4
+		case a == "-6" || a == "--ipv6":
+			ipVersion = 6
+		case a == "--http1.1" || a == "--http1":
+			forceHTTP1 = true
+		case a == "--max-redirs":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --max-redirs")
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return usageErr("invalid --max-redirs: " + v)
+			}
+			if n == 0 {
+				follow = false
+			} else {
+				maxRedirs = n
+			}
+		case a == "--dns-server":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --dns-server")
+			}
+			dnsServer = v
+		case a == "--resolve":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --resolve (want host:port:ip)")
+			}
+			hp, target, err := httpclient.ParseResolveSpec(v)
+			if err != nil {
+				return usageErr(err.Error())
+			}
+			resolveMap[hp] = target
 		case a == "-v" || a == "--trace":
 			traceOut = true
 		case a == "--json":
@@ -657,7 +713,12 @@ func cmdRequest(defaultMethod string, args []string) int {
 		BasicAuth:       basicAuth,
 		Timeout:         timeout,
 		FollowRedirects: follow,
+		MaxRedirects:    maxRedirs,
 		Insecure:        insecure,
+		ForceHTTP1:      forceHTTP1,
+		IPVersion:       ipVersion,
+		DNSServer:       dnsServer,
+		Resolve:         resolveMap,
 		CertFile:        certFile,
 		KeyFile:         keyFile,
 		CACertFile:      caCertFile,
@@ -709,6 +770,17 @@ func cmdRequest(defaultMethod string, args []string) int {
 
 	var analysis *shrink.Analysis
 	res, err := client.Do(context.Background(), reqObj, st, redactor, func(meta store.EntryMeta, body io.Reader) error {
+		if statusOnly {
+			_, _ = io.Copy(io.Discard, body)
+			return nil
+		}
+		if rawBodyOnly {
+			rw := redactor.NewRedactingWriter(os.Stdout)
+			if _, cErr := io.Copy(rw, body); cErr != nil {
+				return cErr
+			}
+			return rw.Close()
+		}
 		a, aErr := shrink.Analyze(meta, body, shrink.Options{
 			MaxTokens:  maxTokens,
 			HeaderMode: headerMode,
@@ -728,6 +800,20 @@ func cmdRequest(defaultMethod string, args []string) int {
 			fmt.Fprintln(os.Stderr, "ERR_TRANSPORT:", security.StripANSI(redactor.RedactString(err.Error())))
 		}
 		return agent.ExitNetwork
+	}
+
+	if statusOnly {
+		fmt.Println(res.Meta.StatusCode)
+		if failHTTP && res.Meta.StatusCode >= 400 {
+			return agent.ExitHTTP
+		}
+		return agent.ExitOK
+	}
+	if rawBodyOnly {
+		if failHTTP && res.Meta.StatusCode >= 400 {
+			return agent.ExitHTTP
+		}
+		return agent.ExitOK
 	}
 
 	// Schema contract snapshot check (--snapshot / --update-snapshot)
@@ -840,6 +926,7 @@ func cmdInspect(args []string) int {
 		schemaOnly = false
 		domMode    = false
 		rawOut     = false
+		rawBodyOut = false
 		prettyOut  = false
 		outputFile = ""
 		traceOut   = false
@@ -885,6 +972,8 @@ func cmdInspect(args []string) int {
 			domMode = true
 		case a == "--raw":
 			rawOut = true
+		case a == "--raw-body" || a == "--body-only":
+			rawBodyOut = true
 		case a == "-v" || a == "--trace":
 			traceOut = true
 		case a == "--as-curl":
@@ -1014,6 +1103,34 @@ func cmdInspect(args []string) int {
 			written = n
 		}
 		fmt.Printf("saved: %s (%s, from %s)\n", outputFile, formatWatchBytes(written), meta.ID)
+		return agent.ExitOK
+	}
+
+	// Raw pipeable stdout (--raw-body / --body-only): clean body or picked JSON without wrappers.
+	if rawBodyOut {
+		if pickExpr != "" {
+			val, err := shrink.Pick(f, pickExpr)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return agent.ExitUsage
+			}
+			var outBytes []byte
+			if prettyOut {
+				outBytes, err = json.MarshalIndent(val, "", "  ")
+			} else {
+				outBytes, err = json.Marshal(val)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			fmt.Println(string(outBytes))
+			return agent.ExitOK
+		}
+		if _, err := io.Copy(os.Stdout, f); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 		return agent.ExitOK
 	}
 
@@ -2546,6 +2663,52 @@ func cmdImportHAR(args []string) int {
 	return agent.ExitOK
 }
 
+func cmdDNS(args []string) int {
+	args = expandEqFlags(args)
+	var (
+		domain  string
+		server  string
+		jsonOut bool
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--server" || a == "--dns-server" || a == "-s":
+			if i+1 >= len(args) {
+				return usageErr("missing value for " + a)
+			}
+			i++
+			server = args[i]
+		case a == "--json":
+			jsonOut = true
+		case strings.HasPrefix(a, "@"):
+			server = strings.TrimPrefix(a, "@")
+		case strings.HasPrefix(a, "-"):
+			return usageErr("unknown flag for dns: " + a)
+		default:
+			if domain != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
+			domain = a
+		}
+	}
+	if domain == "" {
+		return usageErr("usage: pulse dns <domain> [--server 1.1.1.1] [--json]")
+	}
+	res, err := httpclient.LookupDNS(context.Background(), domain, server)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, security.StripANSI(err.Error()))
+		return agent.ExitNetwork
+	}
+	if jsonOut {
+		b, _ := json.Marshal(res)
+		fmt.Println(string(b))
+		return agent.ExitOK
+	}
+	fmt.Println(res.FormatCompact())
+	return agent.ExitOK
+}
+
 func cmdCompletion(args []string) int {
 	if len(args) != 1 {
 		return usageErr("usage: pulse completion <zsh|bash|fish>")
@@ -2628,6 +2791,7 @@ USAGE:
   pulse ws <ws://url> [-m msg]  Send/receive WebSocket frames (RFC 6455)
   pulse load <url> [-n 50 -c 5] Fast concurrent latency & RPS check
   pulse watch <url> [-n 5 -i 1s] Live uncached API polling with per-tick diffs
+  pulse dns <domain> [@1.1.1.1]  Compact DNS lookup (A/AAAA/CNAME/MX/NS/TXT)
   pulse from-curl "curl ..."    Convert/run curl command (--yaml, --run)
   pulse import-postman <file>   Convert Postman v2.x JSON collection to YAML
   pulse import-har <file.har>   Convert browser DevTools HAR to clean YAML
@@ -2652,6 +2816,11 @@ REQUEST FLAGS:
       --retry <N>               Retry on 429/5xx/network with backoff
       --cert/--key/--cacert     Client mTLS certs & custom CA
       --proxy <url>             Explicit HTTP/HTTPS proxy
+      --resolve host:port:ip    Override DNS resolution (keeps TLS SNI & Host)
+      --dns-server <ip[:port]>  Custom DNS resolver (e.g. 1.1.1.1)
+  -4, -6 / --http1.1            Force IPv4/IPv6 or HTTP/1.1
+  -I, --head / --status-only    HEAD headers or numeric status code only
+      --raw-body                Pipe raw response body to stdout without wrappers
       --unix-socket <path>      Connect via Unix domain socket (e.g. Docker API)
       --paginate [--max-pages]  Follow Link rel="next" or next_cursor
       --snapshot / --update-snapshot  Check or update JSON schema contract snapshot

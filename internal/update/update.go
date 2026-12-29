@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,7 +30,17 @@ const (
 	maxArchiveBytes     = 64 * 1024 * 1024
 )
 
-var semverRe = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9A-Za-z.-]+)?$`)
+var (
+	semverReOnce sync.Once
+	semverRe     *regexp.Regexp
+)
+
+func getSemverRe() *regexp.Regexp {
+	semverReOnce.Do(func() {
+		semverRe = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9A-Za-z.-]+)?$`)
+	})
+	return semverRe
+}
 
 // Options controls self-update behavior.
 type Options struct {
@@ -92,7 +103,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	cur := strings.TrimPrefix(strings.TrimSpace(opts.CurrentVersion), "v")
 	latest := strings.TrimPrefix(strings.TrimSpace(latestTag), "v")
-	if !semverRe.MatchString(latest) {
+	if !getSemverRe().MatchString(latest) {
 		return nil, fmt.Errorf("invalid release version tag %q", latestTag)
 	}
 	upToDate := compareSemver(cur, latest) >= 0
@@ -165,8 +176,9 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 // compareSemver returns -1 if a < b, 0 if a == b, +1 if a > b.
 func compareSemver(a, b string) int {
-	ma := semverRe.FindStringSubmatch(a)
-	mb := semverRe.FindStringSubmatch(b)
+	re := getSemverRe()
+	ma := re.FindStringSubmatch(a)
+	mb := re.FindStringSubmatch(b)
 	if ma == nil || mb == nil {
 		if a == b {
 			return 0

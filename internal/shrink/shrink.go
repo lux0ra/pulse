@@ -127,6 +127,18 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		res.Text = SummarizeNDJSON(br)
 		return res, nil
 
+	case "csv":
+		res.Text = SummarizeCSV(br)
+		return res, nil
+
+	case "xml":
+		maxChars := 2400
+		if opts.MaxTokens > 0 {
+			maxChars = opts.MaxTokens * 5
+		}
+		res.Text = SummarizeXML(br, maxChars)
+		return res, nil
+
 	case "binary":
 		mime := ct
 		if idx := strings.IndexByte(mime, ';'); idx > 0 {
@@ -166,6 +178,10 @@ func detectKind(contentType string, peek []byte) string {
 		return "json"
 	case strings.Contains(contentType, "html"), strings.Contains(contentType, "xhtml"):
 		return "html"
+	case strings.Contains(contentType, "text/csv"), strings.Contains(contentType, "tab-separated-values"):
+		return "csv"
+	case strings.Contains(contentType, "xml"), strings.Contains(contentType, "rss"), strings.Contains(contentType, "atom"), strings.Contains(contentType, "svg"):
+		return "xml"
 	case strings.HasPrefix(contentType, "image/"),
 		strings.HasPrefix(contentType, "audio/"),
 		strings.HasPrefix(contentType, "video/"),
@@ -186,8 +202,14 @@ func detectKind(contentType string, peek []byte) string {
 	if bytes.HasPrefix(lower, []byte("<!doctype html")) || bytes.HasPrefix(lower, []byte("<html")) {
 		return "html"
 	}
+	if bytes.HasPrefix(lower, []byte("<?xml")) || bytes.HasPrefix(lower, []byte("<rss")) || bytes.HasPrefix(lower, []byte("<feed")) || bytes.HasPrefix(lower, []byte("<urlset")) || bytes.HasPrefix(lower, []byte("<svg")) {
+		return "xml"
+	}
 	if bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:")) {
 		return "sse"
+	}
+	if isLikelyCSV(trimmed) {
+		return "csv"
 	}
 	return "text"
 }

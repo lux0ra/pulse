@@ -30,11 +30,22 @@ const maxMCPMessageBytes = 32 * 1024 * 1024 // 32 MiB soft cap per JSON-RPC mess
 
 // Server is a lightweight, zero-dependency MCP stdio server exposing Pulse directly to AI agents.
 // It reuses one pooled HTTP client and cache across the entire session for sub-millisecond dispatch.
+type envCacheEntry struct {
+	cwd       string
+	allowOS   bool
+	envMTime  int64
+	locMTime  int64
+	vars      map[string]string
+	secrets   [][2]string
+}
+
 type Server struct {
 	version    string
 	client     *httpclient.Client
 	store      *store.Store
 	allowOSEnv bool
+	envMu      sync.Mutex
+	envCache   *envCacheEntry
 }
 
 // NewServer constructs an MCP server instance.
@@ -317,12 +328,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			follow = *a.FollowRedirects
 		}
 		red := security.NewRedactor()
-		var vars map[string]string
-		if s.allowOSEnv {
-			vars = security.LoadEnv(".", "", red)
-		} else {
-			vars = security.LoadProjectEnv(".", "", red)
-		}
+		vars := s.loadEnvCached(red)
 		safeOutFile := ""
 		if strings.TrimSpace(a.OutputFile) != "" {
 			validated, vErr := validateMCPOutputPath(a.OutputFile)
@@ -652,12 +658,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			return "requests array is empty", true
 		}
 		red := security.NewRedactor()
-		var vars map[string]string
-		if s.allowOSEnv {
-			vars = security.LoadEnv(".", "", red)
-		} else {
-			vars = security.LoadProjectEnv(".", "", red)
-		}
+		vars := s.loadEnvCached(red)
 		lines := make([]string, len(a.Requests))
 		var failCnt atomic.Int64
 		sem := make(chan struct{}, 16)
@@ -902,6 +903,60 @@ func validateMCPOutputPath(rawPath string) (string, error) {
 		}
 	}
 	return resolvedTarget, nil
+}
+
+func (s *Server) loadEnvCached(red *security.Redactor) map[string]string {
+	cwd, _ := os.Getwd()
+	envMT := fileModUnixNano(".env")
+	locMT := fileModUnixNano(".env.local")
+
+	s.envMu.Lock()
+	defer s.envMu.Unlock()
+
+	if !s.allowOSEnv && s.envCache != nil &&
+		s.envCache.cwd == cwd &&
+		s.envCache.allowOS == s.allowOSEnv &&
+		s.envCache.envMTime == envMT &&
+		s.envCache.locMTime == locMT {
+		for _, kv := range s.envCache.secrets {
+			red.Register(kv[0], kv[1])
+		}
+		return s.envCache.vars
+	}
+
+	var vars map[string]string
+	if s.allowOSEnv {
+		vars = security.LoadEnv(".", "", red)
+		return vars
+	}
+	vars = security.LoadProjectEnv(".", "", red)
+	var secrets [][2]string
+	for k, v := range vars {
+		if security.IsSensitiveKey(k) && len(v) >= 6 {
+			secrets = append(secrets, [2]string{k, v})
+		}
+	}
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok && security.IsSensitiveKey(k) && len(v) >= 6 {
+			secrets = append(secrets, [2]string{k, v})
+		}
+	}
+	s.envCache = &envCacheEntry{
+		cwd:      cwd,
+		allowOS:  false,
+		envMTime: envMT,
+		locMTime: locMT,
+		vars:     vars,
+		secrets:  secrets,
+	}
+	return vars
+}
+
+func fileModUnixNano(path string) int64 {
+	if st, err := os.Stat(path); err == nil {
+		return st.ModTime().UnixNano()
+	}
+	return 0
 }
 
 func resolveDeepestAncestor(p string) (string, error) {

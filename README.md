@@ -24,16 +24,16 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.3.1-18181b?style=flat-square" alt="Release: v1.3.1" />
+  <img src="https://img.shields.io/badge/release-v1.4.0-18181b?style=flat-square" alt="Release: v1.4.0" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-7%20AI%20Clients-18181b?style=flat-square" alt="MCP ready for 7 AI clients" />
 </p>
 
 <table align="center">
   <tr>
-    <th align="center"><code>−98.4%</code> vs <code>curl</code></th>
-    <th align="center"><code>−96.7%</code> vs <code>curl | jq</code></th>
-    <th align="center"><code>9.6 MB</code> · <code>4 ms</code> start</th>
+    <th align="center"><code>−98.2%</code> vs <code>curl</code></th>
+    <th align="center"><code>−95.4%</code> vs <code>curl | jq</code></th>
+    <th align="center"><code>9.8 MB</code> · <code>4 ms</code> start</th>
   </tr>
   <tr>
     <td align="center">60× smaller context for AI agents</td>
@@ -142,6 +142,11 @@ pulse spec gen openapi.json -o pulse.yaml   # Generate runnable YAML tests from 
 pulse import-har network.har -o pulse.yaml  # Turn Chrome DevTools HAR into clean secret-free YAML
 pulse import-postman api.postman_collection.json -o pulse.yaml  # Migrate from Postman in 1 command
 pulse run --junit report.xml                # Run pulse.yaml tests (1 line on pass, JUnit XML for CI)
+pulse inspect @last --pick '.items[status=active,price<=50].{id,name}'  # Filter JSON arrays offline (jq-style)
+pulse -I https://example.com                # Quick HEAD + all headers (like curl -I)
+pulse dns github.com @1.1.1.1               # Compact DNS lookup (A/AAAA/CNAME/MX/NS/TXT)
+pulse get --resolve api.prod.com:443:127.0.0.1 https://api.prod.com/health  # Override DNS, keep TLS SNI
+pulse get --status-only https://api.example.com/health  # Print only `200` for bash scripts
 pulse watch https://api.example.com/status -n 5 -i 1s --until '$.state=ready'  # Live uncached polling + diffs
 pulse hook install claude                   # Redirect accidental agent curl calls to pulse
 pulse completion zsh                        # Shell completions (zsh, bash, fish)

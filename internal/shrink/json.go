@@ -554,14 +554,21 @@ func EvalPath(root any, expr string) (any, error) {
 	return applySegments(root, segs)
 }
 
+type filterCond struct {
+	path string
+	op   string // "=", "==", "!=", ">", ">=", "<", "<=", "~="
+	want string
+}
+
 type pathSeg struct {
-	kind   string   // "key", "index", "slice", "wildcard", "project"
-	key    string
-	index  int
-	start  int
-	end    int
-	hasEnd bool
-	fields []string
+	kind    string // "key", "index", "slice", "wildcard", "project", "filter"
+	key     string
+	index   int
+	start   int
+	end     int
+	hasEnd  bool
+	fields  []string
+	filters []filterCond
 }
 
 func parsePath(expr string) ([]pathSeg, error) {
@@ -594,15 +601,20 @@ func parsePath(expr string) ([]pathSeg, error) {
 			continue
 		}
 		if expr[i] == '[' {
-			closeIdx := strings.IndexByte(expr[i:], ']')
+			closeIdx := findMatchingBracket(expr, i)
 			if closeIdx < 0 {
 				return nil, fmt.Errorf("unclosed '[' in %q", expr)
 			}
-			inner := strings.TrimSpace(expr[i+1 : i+closeIdx])
+			inner := strings.TrimSpace(expr[i+1 : closeIdx])
 			if len(inner) >= 2 && ((inner[0] == '"' && inner[len(inner)-1] == '"') || (inner[0] == '\'' && inner[len(inner)-1] == '\'')) {
 				segs = append(segs, pathSeg{kind: "key", key: inner[1 : len(inner)-1]})
 			} else if inner == "*" {
 				segs = append(segs, pathSeg{kind: "wildcard"})
+			} else if conds, ok, fErr := parseFilterBracket(inner); ok {
+				if fErr != nil {
+					return nil, fErr
+				}
+				segs = append(segs, pathSeg{kind: "filter", filters: conds})
 			} else if strings.Contains(inner, ":") {
 				left, right, _ := strings.Cut(inner, ":")
 				start := 0
@@ -630,7 +642,7 @@ func parsePath(expr string) ([]pathSeg, error) {
 				}
 				segs = append(segs, pathSeg{kind: "index", index: idx})
 			}
-			i += closeIdx + 1
+			i = closeIdx + 1
 			continue
 		}
 		// Read key until '.', '[', or '{'.
@@ -760,6 +772,22 @@ func applySegments(cur any, segs []pathSeg) (any, error) {
 		}
 		return out, nil
 
+	case "filter":
+		arr, ok := cur.([]any)
+		if !ok {
+			return nil, fmt.Errorf("cannot filter non-array %T", cur)
+		}
+		matched := make([]any, 0, len(arr))
+		for _, elem := range arr {
+			if matchesAllFilters(elem, seg.filters) {
+				matched = append(matched, elem)
+			}
+		}
+		if len(rest) == 0 {
+			return matched, nil
+		}
+		return applySegments(matched, rest)
+
 	case "project":
 		switch v := cur.(type) {
 		case map[string]any:
@@ -793,6 +821,217 @@ func projectObject(m map[string]any, fields []string) map[string]any {
 		}
 	}
 	return proj
+}
+
+func findMatchingBracket(s string, open int) int {
+	inS, inD, esc := false, false, false
+	depth := 0
+	for i := open; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if c == '\\' && (inS || inD) {
+			esc = true
+			continue
+		}
+		if c == '\'' && !inD {
+			inS = !inS
+			continue
+		}
+		if c == '"' && !inS {
+			inD = !inD
+			continue
+		}
+		if !inS && !inD {
+			if c == '[' {
+				depth++
+			} else if c == ']' {
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func parseFilterBracket(inner string) ([]filterCond, bool, error) {
+	if !strings.ContainsAny(inner, "=<>~") {
+		return nil, false, nil
+	}
+	parts := splitFilterParts(inner)
+	conds := make([]filterCond, 0, len(parts))
+	ops := []string{"!=", "==", ">=", "<=", "~=", "=", ">", "<"}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		foundOp := ""
+		opIdx := -1
+		for _, op := range ops {
+			if idx := findOpOutsideQuotes(p, op); idx >= 0 {
+				foundOp = op
+				opIdx = idx
+				break
+			}
+		}
+		if foundOp == "" || opIdx == 0 {
+			return nil, true, fmt.Errorf("invalid filter expression %q (want key=value)", p)
+		}
+		path := strings.TrimSpace(p[:opIdx])
+		want := strings.TrimSpace(p[opIdx+len(foundOp):])
+		if len(want) >= 2 && ((want[0] == '"' && want[len(want)-1] == '"') || (want[0] == '\'' && want[len(want)-1] == '\'')) {
+			want = want[1 : len(want)-1]
+		}
+		conds = append(conds, filterCond{path: path, op: foundOp, want: want})
+	}
+	if len(conds) == 0 {
+		return nil, false, nil
+	}
+	return conds, true, nil
+}
+
+func splitFilterParts(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inS, inD, esc := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			cur.WriteByte(c)
+			esc = false
+			continue
+		}
+		if c == '\\' && (inS || inD) {
+			cur.WriteByte(c)
+			esc = true
+			continue
+		}
+		if c == '\'' && !inD {
+			inS = !inS
+		} else if c == '"' && !inS {
+			inD = !inD
+		}
+		if !inS && !inD && c == ',' {
+			out = append(out, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func findOpOutsideQuotes(s, op string) int {
+	inS, inD, esc := false, false, false
+	for i := 0; i <= len(s)-len(op); i++ {
+		c := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if c == '\\' && (inS || inD) {
+			esc = true
+			continue
+		}
+		if c == '\'' && !inD {
+			inS = !inS
+			continue
+		}
+		if c == '"' && !inS {
+			inD = !inD
+			continue
+		}
+		if !inS && !inD && s[i:i+len(op)] == op {
+			return i
+		}
+	}
+	return -1
+}
+
+func matchesAllFilters(elem any, conds []filterCond) bool {
+	for _, c := range conds {
+		val, err := EvalPath(elem, c.path)
+		if err != nil {
+			return false
+		}
+		if !matchFilterValue(val, c.op, c.want) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchFilterValue(val any, op, want string) bool {
+	gotStr := scalarString(val)
+	switch op {
+	case "=", "==":
+		return gotStr == want
+	case "!=":
+		return gotStr != want
+	case "~=":
+		return strings.Contains(strings.ToLower(gotStr), strings.ToLower(want))
+	case ">", ">=", "<", "<=":
+		gf, gOk := toFloat64(val)
+		wf, wErr := strconv.ParseFloat(want, 64)
+		if !gOk || wErr != nil {
+			return false
+		}
+		switch op {
+		case ">":
+			return gf > wf
+		case ">=":
+			return gf >= wf
+		case "<":
+			return gf < wf
+		case "<=":
+			return gf <= wf
+		}
+	}
+	return false
+}
+
+func scalarString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case bool:
+		return strconv.FormatBool(x)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case string:
+		f, err := strconv.ParseFloat(x, 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func humanBytes(n int64) string {

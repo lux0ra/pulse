@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 
@@ -102,7 +103,17 @@ type pmEnvFile struct {
 	} `json:"values"`
 }
 
-var pmStatusRe = regexp.MustCompile(`(?:to\.have\.status|responseCode\.code\s*===?)\s*\(?\s*([1-5][0-9]{2})`)
+var (
+	pmStatusReOnce sync.Once
+	pmStatusRe     *regexp.Regexp
+)
+
+func getPMStatusRe() *regexp.Regexp {
+	pmStatusReOnce.Do(func() {
+		pmStatusRe = regexp.MustCompile(`(?:to\.have\.status|responseCode\.code\s*===?)\s*\(?\s*([1-5][0-9]{2})`)
+	})
+	return pmStatusRe
+}
 
 // ImportFile converts a Postman Collection v2.0/v2.1 JSON file (and optional Postman Environment JSON)
 // into a Pulse Collection with automatic secret-placeholder redaction.
@@ -323,7 +334,7 @@ func convertRequest(name string, req *pmRequest, events []pmEvent, red *security
 			continue
 		}
 		script := strings.Join(ev.Script.Exec, "\n")
-		if m := pmStatusRe.FindStringSubmatch(script); len(m) == 2 {
+		if m := getPMStatusRe().FindStringSubmatch(script); len(m) == 2 {
 			var code int
 			_, _ = fmt.Sscanf(m[1], "%d", &code)
 			if code > 0 {
