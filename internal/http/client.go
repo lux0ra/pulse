@@ -3,21 +3,23 @@ package httpclient
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/store"
@@ -69,32 +72,49 @@ type FormField struct {
 
 // Request defines an outgoing HTTP request with full curl-parity options.
 type Request struct {
-	Method          string
-	URL             string
-	Query           url.Values
-	Headers         http.Header
-	Body            io.Reader
-	BodyBytes       []byte // reusable body for --retry
-	FormFields      []FormField
-	BasicAuth       string // "user:pass"
-	Timeout         time.Duration
-	FollowRedirects bool
-	MaxRedirects    int // 0 -> default 10 when FollowRedirects is true
-	Insecure        bool
-	ForceHTTP1      bool
-	IPVersion       int               // 0=auto, 4=IPv4 only, 6=IPv6 only
-	DNSServer       string            // custom DNS server (e.g. 1.1.1.1 or 8.8.8.8:53)
-	Resolve         map[string]string // host:port -> ip:port overrides (--resolve)
-	CertFile        string
-	KeyFile         string
-	CACertFile      string
-	ProxyURL        string
-	UnixSocket      string
-	CookieFile      string // load/save cookies JSON file
-	Retries         int
-	RetryDelay      time.Duration
-	OutputFile      string // stream raw response body directly to file (-o)
-	MaxBodyBytes    int64
+	Method                 string
+	URL                    string
+	Query                  url.Values
+	Headers                http.Header
+	RemoveHeaders          []string // header names explicitly cleared (e.g. -H "User-Agent:")
+	Body                   io.Reader
+	BodyBytes              []byte // reusable body for --retry
+	FormFields             []FormField
+	BasicAuth              string // "user:pass" or "user"
+	Timeout                time.Duration
+	ConnectTimeout         time.Duration
+	FollowRedirects        bool
+	MaxRedirects           int // 0 -> default 10 when FollowRedirects is true
+	Insecure               bool
+	MinTLSVersion          uint16
+	MaxTLSVersion          uint16
+	ForceHTTP1             bool
+	IPVersion              int               // 0=auto, 4=IPv4 only, 6=IPv6 only
+	DNSServer              string            // custom DNS server (e.g. 1.1.1.1 or 8.8.8.8:53)
+	Resolve                map[string]string // host:port -> ip:port overrides (--resolve)
+	ConnectTo              map[string]string // host1:port1 -> host2:port2 overrides (--connect-to)
+	CertFile               string
+	KeyFile                string
+	CACertFile             string
+	ProxyURL               string
+	ProxyUser              string // -U user:pass
+	NoProxy                string // --noproxy comma-separated hosts or "*"
+	UnixSocket             string
+	CookieFile             string          // legacy combined load/save cookies file
+	CookieIn               string          // -b file or inline "k=v; ..."
+	CookieOut              string          // -c file or "-" for stdout
+	CookieOutWriter        io.Writer       // destination for -c -
+	Jar                    *cookiejar.Jar  // optional shared jar (e.g. collection cookies: true)
+	Retries                int
+	RetryDelay             time.Duration
+	OutputFile             string    // stream raw response body directly to file (-o) or "-" for stdout
+	OutputWriter           io.Writer // destination for -o -
+	Range                  string    // -r bytes range (e.g. "0-1023")
+	ResumeAt               int64     // -C <offset>
+	ResumeAuto             bool      // -C - (auto-detect existing OutputFile size)
+	CursorParam            string    // override cursor query parameter for pagination
+	PreserveAcceptEncoding bool      // do not sanitize explicit Accept-Encoding header
+	MaxBodyBytes           int64
 	// OnRawHeaders, if set, receives unredacted response headers (e.g. for collection secret extract).
 	OnRawHeaders func(http.Header)
 }
@@ -183,7 +203,12 @@ func (c *Client) Do(
 	if redactor != nil {
 		redactor.RegisterURLSecrets(finalURL)
 		if req.ProxyURL != "" {
-			redactor.RegisterURLSecrets(req.ProxyURL)
+			redactor.RegisterURLSecrets(normalizeProxyURL(req.ProxyURL))
+		}
+		if req.ProxyUser != "" {
+			if _, pass, ok := strings.Cut(req.ProxyUser, ":"); ok && len(pass) >= 6 {
+				redactor.Register("PROXY_PASS", pass)
+			}
 		}
 		for k, vals := range req.Headers {
 			if security.IsSensitiveHeader(k) {
@@ -194,15 +219,24 @@ func (c *Client) Do(
 		}
 	}
 
-	// Build multipart body if FormFields are set.
+	// Build streaming multipart body if FormFields are set (O(1) RAM via io.Pipe unless retrying).
 	var formContentType string
 	if len(req.FormFields) > 0 {
-		mpBytes, ct, mpErr := buildMultipart(req.FormFields)
-		if mpErr != nil {
-			return nil, &RequestError{Code: ErrInvalidURL, Err: mpErr}
+		if err := validateFormFields(req.FormFields); err != nil {
+			return nil, &RequestError{Code: ErrInvalidURL, Err: err}
 		}
-		req.BodyBytes = mpBytes
-		formContentType = ct
+		if req.Retries > 0 {
+			mpBytes, ct, mpErr := buildMultipartBuffered(req.FormFields, maxRetryBodyBytes)
+			if mpErr != nil {
+				return nil, &RequestError{Code: ErrInvalidURL, Err: mpErr}
+			}
+			req.BodyBytes = mpBytes
+			formContentType = ct
+		} else {
+			mpReader, ct := streamMultipart(req.FormFields)
+			req.Body = mpReader
+			formContentType = ct
+		}
 		if method == http.MethodGet {
 			method = http.MethodPost
 		}
@@ -223,6 +257,10 @@ func (c *Client) Do(
 
 	tr, err := c.buildTransport(req)
 	if err != nil {
+		var re *RequestError
+		if errors.As(err, &re) {
+			return nil, re
+		}
 		return nil, &RequestError{Code: ErrTLS, Err: err}
 	}
 	if tr != c.transport {
@@ -235,11 +273,35 @@ func (c *Client) Do(
 	var (
 		jar           *cookiejar.Jar
 		cookieTracker *cookieStore
+		inlineCookie  string
 	)
+	cookieIn := req.CookieIn
+	cookieOut := req.CookieOut
 	if req.CookieFile != "" {
-		if j, err := cookiejar.New(nil); err == nil {
+		if cookieIn == "" {
+			cookieIn = req.CookieFile
+		}
+		if cookieOut == "" {
+			cookieOut = req.CookieFile
+		}
+	}
+	if cookieIn != "" && IsInlineCookieSpec(cookieIn) {
+		inlineCookie = cookieIn
+		if redactor != nil {
+			redactor.RegisterHeaderSecrets("Cookie", inlineCookie)
+		}
+		cookieIn = ""
+	}
+	if req.Jar != nil {
+		jar = req.Jar
+		hc.Jar = jar
+		if cookieOut != "" {
+			cookieTracker = newCookieStore()
+		}
+	} else if cookieIn != "" || cookieOut != "" {
+		if j, err := NewCookieJar(); err == nil {
 			jar = j
-			cookieTracker = loadCookieFile(jar, req.CookieFile, redactor)
+			cookieTracker = loadCookieFile(jar, cookieIn, redactor)
 			hc.Jar = jar
 		}
 	}
@@ -306,17 +368,19 @@ func (c *Client) Do(
 
 		canRetry := attempt < maxAttempts
 		res, retryAfter, retryable, respCookies, respFinalURL, err := c.doOnce(
-			ctx, hc, method, finalURL, formContentType, timeout, req, canRetry, st, redactor, &redirMu, &redirects, consumer,
+			ctx, hc, method, finalURL, formContentType, inlineCookie, timeout, req, canRetry, st, redactor, &redirMu, &redirects, consumer,
 		)
 		if err == nil {
 			res.Attempts = attempt
-			if cookieTracker != nil && req.CookieFile != "" {
+			if cookieTracker != nil && cookieOut != "" {
 				targetURL := parsedURL
 				if respFinalURL != nil {
 					targetURL = respFinalURL
 				}
 				cookieTracker.record(targetURL, respCookies)
-				_ = cookieTracker.save(req.CookieFile)
+				if err := cookieTracker.save(cookieOut, req.CookieOutWriter); err != nil {
+					res.CacheErr = err
+				}
 			}
 			return res, nil
 		}
@@ -332,7 +396,7 @@ func (c *Client) Do(
 		if wait > 10*time.Second {
 			wait = 10 * time.Second
 		}
-		if retryAfter > 0 && retryAfter < 30*time.Second {
+		if retryAfter > 0 && retryAfter <= 60*time.Second {
 			wait = retryAfter
 		}
 		select {
@@ -347,7 +411,7 @@ func (c *Client) Do(
 func (c *Client) doOnce(
 	parentCtx context.Context,
 	hc *http.Client,
-	method, finalURL, formContentType string,
+	method, finalURL, formContentType, inlineCookie string,
 	timeout time.Duration,
 	req Request,
 	canRetry bool,
@@ -364,7 +428,7 @@ func (c *Client) doOnce(
 		traceMu    sync.Mutex
 		tStart     = time.Now()
 		tDNSStart  time.Time
-		tConnStart time.Time
+		connStarts = make(map[string]time.Time)
 		tTLSStart  time.Time
 		timings    store.Timings
 		remoteAddr string
@@ -378,19 +442,23 @@ func (c *Client) doOnce(
 		DNSDone: func(httptrace.DNSDoneInfo) {
 			traceMu.Lock()
 			if !tDNSStart.IsZero() {
-				timings.DNSMs = time.Since(tDNSStart).Milliseconds()
+				timings.DNSMs += time.Since(tDNSStart).Milliseconds()
+				tDNSStart = time.Time{}
 			}
 			traceMu.Unlock()
 		},
-		ConnectStart: func(string, string) {
+		ConnectStart: func(_, addr string) {
 			traceMu.Lock()
-			tConnStart = time.Now()
+			connStarts[addr] = time.Now()
 			traceMu.Unlock()
 		},
-		ConnectDone: func(string, string, error) {
+		ConnectDone: func(_, addr string, err error) {
 			traceMu.Lock()
-			if !tConnStart.IsZero() {
-				timings.ConnectMs = time.Since(tConnStart).Milliseconds()
+			if st, ok := connStarts[addr]; ok {
+				delete(connStarts, addr)
+				if err == nil {
+					timings.ConnectMs += time.Since(st).Milliseconds()
+				}
 			}
 			traceMu.Unlock()
 		},
@@ -409,7 +477,8 @@ func (c *Client) doOnce(
 		TLSHandshakeDone: func(tls.ConnectionState, error) {
 			traceMu.Lock()
 			if !tTLSStart.IsZero() {
-				timings.TLSMs = time.Since(tTLSStart).Milliseconds()
+				timings.TLSMs += time.Since(tTLSStart).Milliseconds()
+				tTLSStart = time.Time{}
 			}
 			traceMu.Unlock()
 		},
@@ -431,6 +500,10 @@ func (c *Client) doOnce(
 	if err != nil {
 		return nil, 0, false, nil, nil, &RequestError{Code: ErrInvalidURL, Err: err}
 	}
+	removed := make(map[string]bool, len(req.RemoveHeaders))
+	for _, rk := range req.RemoveHeaders {
+		removed[strings.ToLower(strings.TrimSpace(rk))] = true
+	}
 	for k, vals := range req.Headers {
 		if strings.EqualFold(k, "Host") {
 			if len(vals) > 0 && vals[0] != "" {
@@ -440,7 +513,11 @@ func (c *Client) doOnce(
 		}
 		if strings.EqualFold(k, "Accept-Encoding") {
 			if len(vals) > 0 {
-				httpReq.Header.Set("Accept-Encoding", SanitizeAcceptEncoding(strings.Join(vals, ", ")))
+				val := strings.Join(vals, ", ")
+				if !req.PreserveAcceptEncoding {
+					val = SanitizeAcceptEncoding(val)
+				}
+				httpReq.Header.Set("Accept-Encoding", val)
 			}
 			continue
 		}
@@ -448,23 +525,60 @@ func (c *Client) doOnce(
 			httpReq.Header.Add(k, v)
 		}
 	}
+	if inlineCookie != "" {
+		if existing := httpReq.Header.Get("Cookie"); existing != "" {
+			httpReq.Header.Set("Cookie", existing+"; "+inlineCookie)
+		} else {
+			httpReq.Header.Set("Cookie", inlineCookie)
+		}
+	}
 	if formContentType != "" {
 		httpReq.Header.Set("Content-Type", formContentType)
 	}
 	if req.BasicAuth != "" {
-		encoded := base64.StdEncoding.EncodeToString([]byte(req.BasicAuth))
+		authVal := req.BasicAuth
+		if !strings.Contains(authVal, ":") {
+			authVal += ":"
+		}
+		encoded := base64.StdEncoding.EncodeToString([]byte(authVal))
 		httpReq.Header.Set("Authorization", "Basic "+encoded)
 		if redactor != nil {
 			redactor.Register("BASIC_AUTH", encoded)
-			if _, pass, ok := strings.Cut(req.BasicAuth, ":"); ok && len(pass) >= 6 {
+			user, pass, _ := strings.Cut(authVal, ":")
+			if len(pass) >= 6 {
 				redactor.Register("BASIC_PASS", pass)
+			} else if pass == "" && len(user) >= 6 {
+				redactor.Register("BASIC_USER", user)
 			}
 		}
 	}
-	if httpReq.Header.Get("User-Agent") == "" {
-		httpReq.Header.Set("User-Agent", "pulse/1.0")
+
+	// Range / Resume (-r / -C)
+	var resumeOffset int64
+	if req.ResumeAuto && req.OutputFile != "" && req.OutputFile != "-" {
+		if fi, sErr := os.Stat(req.OutputFile); sErr == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			resumeOffset = fi.Size()
+		}
+	} else if req.ResumeAt > 0 {
+		resumeOffset = req.ResumeAt
 	}
-	if httpReq.Header.Get("Accept") == "" {
+	if resumeOffset > 0 && httpReq.Header.Get("Range") == "" {
+		httpReq.Header.Set("Range", fmt.Sprintf("bytes=%d-", resumeOffset))
+	} else if req.Range != "" && httpReq.Header.Get("Range") == "" {
+		rv := strings.TrimSpace(req.Range)
+		if !strings.HasPrefix(strings.ToLower(rv), "bytes=") {
+			rv = "bytes=" + rv
+		}
+		httpReq.Header.Set("Range", rv)
+	}
+
+	if httpReq.Header.Get("User-Agent") == "" && !removed["user-agent"] {
+		httpReq.Header.Set("User-Agent", "pulse/1.5")
+	} else if removed["user-agent"] && httpReq.Header.Get("User-Agent") == "" {
+		// Prevent net/http from injecting "Go-http-client/1.1" when user explicitly suppressed User-Agent.
+		httpReq.Header["User-Agent"] = []string{""}
+	}
+	if httpReq.Header.Get("Accept") == "" && !removed["accept"] {
 		httpReq.Header.Set("Accept", "*/*")
 	}
 
@@ -475,9 +589,10 @@ func (c *Client) doOnce(
 	}
 	defer resp.Body.Close()
 
-	// Retry on 429 or 502/503/504 ONLY if another attempt remains; on the final attempt
+	// Retry on 408/429/502/503/504 ONLY if another attempt remains; on the final attempt
 	// return the real HTTP response so callers see the status, headers, and error body.
-	if canRetry && (resp.StatusCode == http.StatusTooManyRequests ||
+	if canRetry && (resp.StatusCode == http.StatusRequestTimeout ||
+		resp.StatusCode == http.StatusTooManyRequests ||
 		resp.StatusCode == http.StatusBadGateway ||
 		resp.StatusCode == http.StatusServiceUnavailable ||
 		resp.StatusCode == http.StatusGatewayTimeout) {
@@ -511,12 +626,21 @@ func (c *Client) doOnce(
 		case "deflate":
 			br := bufio.NewReader(resp.Body)
 			if peek, pErr := br.Peek(2); pErr == nil && len(peek) == 2 {
-				if zr, zErr := zlib.NewReader(br); zErr == nil {
-					defer zr.Close()
-					respBody = zr
-					respHeaders.Del("Content-Encoding")
+				isZlib := (peek[0]&0x0f) == 8 && (int(peek[0])*256+int(peek[1]))%31 == 0
+				if isZlib {
+					if zr, zErr := zlib.NewReader(br); zErr == nil {
+						defer zr.Close()
+						respBody = zr
+						respHeaders.Del("Content-Encoding")
+					} else {
+						respBody = br
+					}
 				} else {
-					respBody = br
+					// Raw RFC 1951 deflate (no 2-byte zlib header).
+					fr := flate.NewReader(br)
+					defer fr.Close()
+					respBody = fr
+					respHeaders.Del("Content-Encoding")
 				}
 			} else {
 				respBody = br
@@ -526,7 +650,12 @@ func (c *Client) doOnce(
 
 	maxCap := req.MaxBodyBytes
 	if maxCap <= 0 {
-		maxCap = DefaultMaxBodyCap
+		if req.OutputFile != "" || req.OutputWriter != nil {
+			// Do not silently truncate explicit file/stream downloads (-o).
+			maxCap = 1<<62 - 1
+		} else {
+			maxCap = DefaultMaxBodyCap
+		}
 	}
 	limReader := &countingLimitReader{r: respBody, limit: maxCap}
 
@@ -563,6 +692,26 @@ func (c *Client) doOnce(
 		effURL = resp.Request.URL.String()
 	}
 
+	// Capture redacted request headers and a capped UTF-8 request body preview for replay (`--as-curl`, History -> Send).
+	var storedReqHdrs http.Header
+	if len(httpReq.Header) > 0 {
+		cloneReqH := httpReq.Header.Clone()
+		cloneReqH.Del("Accept-Encoding")
+		if cloneReqH.Get("User-Agent") == "pulse/1.5" {
+			cloneReqH.Del("User-Agent")
+		}
+		if cloneReqH.Get("Accept") == "*/*" {
+			cloneReqH.Del("Accept")
+		}
+		if len(cloneReqH) > 0 {
+			storedReqHdrs = redactor.RedactHeaders(cloneReqH)
+		}
+	}
+	var storedReqBody string
+	if len(req.BodyBytes) > 0 && len(req.BodyBytes) <= store.MaxStoredReqBody && utf8.Valid(req.BodyBytes) && !bytes.ContainsRune(req.BodyBytes, 0) {
+		storedReqBody = redactor.RedactString(string(req.BodyBytes))
+	}
+
 	meta := store.EntryMeta{
 		Timestamp:   time.Now().UTC(),
 		Method:      method,
@@ -571,6 +720,8 @@ func (c *Client) doOnce(
 		Status:      resp.Status,
 		ContentType: resp.Header.Get("Content-Type"),
 		Headers:     redactor.RedactHeaders(respHeaders),
+		ReqHeaders:  storedReqHdrs,
+		ReqBody:     storedReqBody,
 		Timings:     snapTimings,
 		Trace:       traceInfo,
 	}
@@ -579,19 +730,40 @@ func (c *Client) doOnce(
 		ws           *store.WriteSession
 		cacheErr     error
 		outFile      *os.File
+		outIsRegular bool
 		streamReader io.Reader = limReader
 	)
 
-	if req.OutputFile != "" {
-		f, fErr := os.OpenFile(req.OutputFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if fErr != nil {
-			return nil, 0, false, nil, nil, fmt.Errorf("open output file: %w", fErr)
+	if req.OutputFile == "-" {
+		dst := req.OutputWriter
+		if dst == nil {
+			dst = os.Stdout
 		}
-		outFile = f
-		streamReader = io.TeeReader(streamReader, outFile)
+		streamReader = io.TeeReader(streamReader, dst)
+	} else if req.OutputFile != "" {
+		// If resuming and server returns 416 Range Not Satisfiable, file is already complete; don't overwrite!
+		if !(resumeOffset > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable) {
+			flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+			if resumeOffset > 0 && resp.StatusCode == http.StatusPartialContent {
+				flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+			}
+			f, fErr := os.OpenFile(req.OutputFile, flags, 0o600)
+			if fErr != nil {
+				return nil, 0, false, nil, nil, fmt.Errorf("open output file: %w", fErr)
+			}
+			if fi, sErr := f.Stat(); sErr == nil && fi.Mode().IsRegular() {
+				outIsRegular = true
+			}
+			outFile = f
+			streamReader = io.TeeReader(streamReader, outFile)
+		}
+	} else if req.OutputWriter != nil {
+		streamReader = io.TeeReader(streamReader, req.OutputWriter)
 	}
 
-	if st != nil {
+	// Skip disk response cache for explicit -o file downloads so downloading large archives
+	// doesn't evict the 50 MB response cache.
+	if st != nil && req.OutputFile == "" && req.OutputWriter == nil {
 		ws, cacheErr = st.BeginWrite(redactor)
 		if cacheErr == nil {
 			streamReader = io.TeeReader(streamReader, ws)
@@ -604,7 +776,9 @@ func (c *Client) doOnce(
 		}
 		if outFile != nil {
 			_ = outFile.Close()
-			_ = os.Remove(req.OutputFile)
+			if outIsRegular && resumeOffset == 0 {
+				_ = os.Remove(req.OutputFile)
+			}
 		}
 	}
 
@@ -619,15 +793,19 @@ func (c *Client) doOnce(
 		return nil, 0, false, nil, nil, classifyError(copyErr, redactor)
 	}
 	if outFile != nil {
-		if err := outFile.Sync(); err != nil {
-			cleanupOnErr()
-			return nil, 0, false, nil, nil, fmt.Errorf("sync output file: %w", err)
+		if outIsRegular {
+			if err := outFile.Sync(); err != nil {
+				cleanupOnErr()
+				return nil, 0, false, nil, nil, fmt.Errorf("sync output file: %w", err)
+			}
 		}
 		if err := outFile.Close(); err != nil {
 			if ws != nil {
 				ws.Abort()
 			}
-			_ = os.Remove(req.OutputFile)
+			if outIsRegular && resumeOffset == 0 {
+				_ = os.Remove(req.OutputFile)
+			}
 			return nil, 0, false, nil, nil, fmt.Errorf("close output file: %w", err)
 		}
 		outFile = nil
@@ -693,15 +871,53 @@ func isRetryableError(err error) bool {
 		}
 	}
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "stopped after 10 redirects") || strings.Contains(msg, "unsupported protocol scheme") {
+	if (strings.Contains(msg, "stopped after ") && strings.Contains(msg, " redirects")) ||
+		strings.Contains(msg, "unsupported protocol scheme") {
 		return false
 	}
 	return true
 }
 
+func normalizeProxyURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	return s
+}
+
+func matchesNoProxy(noProxy, host string) bool {
+	if noProxy == "" {
+		return false
+	}
+	if strings.TrimSpace(noProxy) == "*" {
+		return true
+	}
+	lh := strings.ToLower(host)
+	for _, entry := range strings.Split(noProxy, ",") {
+		e := strings.ToLower(strings.TrimSpace(entry))
+		if e == "" {
+			continue
+		}
+		if e == "*" || lh == e {
+			return true
+		}
+		eNoDot := strings.TrimPrefix(e, ".")
+		if lh == eNoDot || strings.HasSuffix(lh, "."+eNoDot) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 	needClone := req.Insecure || req.CertFile != "" || req.CACertFile != "" || req.ProxyURL != "" ||
-		req.UnixSocket != "" || req.ForceHTTP1 || req.IPVersion != 0 || req.DNSServer != "" || len(req.Resolve) > 0
+		req.NoProxy != "" || req.UnixSocket != "" || req.ForceHTTP1 || req.IPVersion != 0 ||
+		req.DNSServer != "" || len(req.Resolve) > 0 || len(req.ConnectTo) > 0 ||
+		req.ConnectTimeout > 0 || req.Timeout > 10*time.Second || req.MinTLSVersion != 0 || req.MaxTLSVersion != 0
 	if !needClone {
 		return c.transport, nil
 	}
@@ -712,12 +928,42 @@ func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 		tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
 	}
 
+	dialTimeout := 10 * time.Second
+	if req.ConnectTimeout > 0 {
+		dialTimeout = req.ConnectTimeout
+	} else if req.Timeout > dialTimeout {
+		dialTimeout = req.Timeout
+	}
+	tr.TLSHandshakeTimeout = dialTimeout
+
 	if req.ProxyURL != "" {
-		pu, err := url.Parse(req.ProxyURL)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy URL: %w", err)
+		pu, err := url.Parse(normalizeProxyURL(req.ProxyURL))
+		if err != nil || pu.Host == "" {
+			return nil, &RequestError{Code: ErrInvalidURL, Err: fmt.Errorf("invalid proxy URL %q", req.ProxyURL)}
 		}
-		tr.Proxy = http.ProxyURL(pu)
+		if req.ProxyUser != "" && pu.User == nil {
+			u, p, ok := strings.Cut(req.ProxyUser, ":")
+			if ok {
+				pu.User = url.UserPassword(u, p)
+			} else {
+				pu.User = url.User(u)
+			}
+		}
+		noProxy := req.NoProxy
+		tr.Proxy = func(r *http.Request) (*url.URL, error) {
+			if matchesNoProxy(noProxy, r.URL.Hostname()) {
+				return nil, nil
+			}
+			return pu, nil
+		}
+	} else if req.NoProxy != "" {
+		noProxy := req.NoProxy
+		tr.Proxy = func(r *http.Request) (*url.URL, error) {
+			if matchesNoProxy(noProxy, r.URL.Hostname()) {
+				return nil, nil
+			}
+			return http.ProxyFromEnvironment(r)
+		}
 	}
 
 	if req.UnixSocket != "" {
@@ -726,24 +972,24 @@ func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 			tr.Proxy = nil // don't route Unix socket traffic through HTTP_PROXY
 		}
 		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "unix", sock)
+			return (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "unix", sock)
 		}
 		tr.ForceAttemptHTTP2 = false
-	} else if req.IPVersion != 0 || req.DNSServer != "" || len(req.Resolve) > 0 {
+	} else {
 		dialer := &net.Dialer{
-			Timeout:   10 * time.Second,
+			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
 			Resolver:  BuildResolver(req.DNSServer),
 		}
 		resolveMap := req.Resolve
+		connectToMap := req.ConnectTo
 		ipVer := req.IPVersion
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if len(resolveMap) > 0 {
-				if h, p, err := net.SplitHostPort(addr); err == nil {
-					if override, ok := resolveMap[net.JoinHostPort(strings.ToLower(h), p)]; ok {
-						addr = override
-					}
-				}
+			if dst, ok := LookupConnectTo(connectToMap, addr); ok {
+				addr = dst
+			}
+			if override, ok := LookupResolve(resolveMap, addr); ok {
+				addr = override
 			}
 			if ipVer == 4 {
 				network = "tcp4"
@@ -754,9 +1000,11 @@ func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 		}
 	}
 
-	if req.Insecure || req.CertFile != "" || req.CACertFile != "" {
+	if req.Insecure || req.CertFile != "" || req.CACertFile != "" || req.MinTLSVersion != 0 || req.MaxTLSVersion != 0 {
 		tlsCfg := &tls.Config{
 			InsecureSkipVerify: req.Insecure, //nolint:gosec // explicit --insecure flag
+			MinVersion:         req.MinTLSVersion,
+			MaxVersion:         req.MaxTLSVersion,
 		}
 		if req.CertFile != "" {
 			keyFile := req.KeyFile
@@ -788,175 +1036,168 @@ func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 	return tr, nil
 }
 
-func buildMultipart(fields []FormField) ([]byte, string, error) {
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
+type parsedFormField struct {
+	key         string
+	value       string
+	isFile      bool // @filepath (upload as file attachment)
+	isTextFile  bool // <filepath (read file contents as text field)
+	filename    string
+	contentType string
+}
+
+func parseFormFieldSpec(f FormField) parsedFormField {
+	pf := parsedFormField{key: f.Key, value: f.Value}
+	raw := f.Value
+	// Parse optional curl `;type=...` and `;filename=...` suffixes.
+	parts := strings.Split(raw, ";")
+	var baseParts []string
+	for idx, p := range parts {
+		if idx == 0 {
+			baseParts = append(baseParts, p)
+			continue
+		}
+		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "type") {
+			pf.contentType = strings.TrimSpace(v)
+		} else if ok && strings.EqualFold(strings.TrimSpace(k), "filename") {
+			pf.filename = strings.Trim(strings.TrimSpace(v), `"`)
+		} else {
+			baseParts = append(baseParts, p)
+		}
+	}
+	pf.value = strings.Join(baseParts, ";")
+	if strings.HasPrefix(pf.value, "@") {
+		pf.isFile = true
+		pf.value = pf.value[1:]
+		if pf.filename == "" {
+			pf.filename = filepath.Base(pf.value)
+		}
+	} else if strings.HasPrefix(pf.value, "<") {
+		pf.isTextFile = true
+		pf.value = pf.value[1:]
+	}
+	return pf
+}
+
+func validateFormFields(fields []FormField) error {
 	for _, f := range fields {
-		if strings.HasPrefix(f.Value, "@") {
-			filePath := f.Value[1:]
-			file, err := os.Open(filePath)
+		pf := parseFormFieldSpec(f)
+		if pf.isFile || pf.isTextFile {
+			file, err := os.Open(pf.value)
 			if err != nil {
-				return nil, "", fmt.Errorf("open form file %s: %w", filePath, err)
+				return fmt.Errorf("open form file %s: %w", pf.value, err)
 			}
-			part, err := mw.CreateFormFile(f.Key, filepath.Base(filePath))
+			_ = file.Close()
+		}
+	}
+	return nil
+}
+
+func writeMultipartParts(mw *multipart.Writer, fields []FormField) error {
+	escapeQuotes := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	for _, f := range fields {
+		pf := parseFormFieldSpec(f)
+		switch {
+		case pf.isFile:
+			file, err := os.Open(pf.value)
+			if err != nil {
+				return fmt.Errorf("open form file %s: %w", pf.value, err)
+			}
+			ct := pf.contentType
+			if ct == "" {
+				if ext := filepath.Ext(pf.filename); ext != "" {
+					ct = mime.TypeByExtension(ext)
+				}
+				if ct == "" {
+					ct = "application/octet-stream"
+				}
+			}
+			h := make(textproto.MIMEHeader)
+			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, escapeQuotes.Replace(pf.key), escapeQuotes.Replace(pf.filename)))
+			h.Set("Content-Type", ct)
+			part, err := mw.CreatePart(h)
 			if err != nil {
 				_ = file.Close()
-				return nil, "", err
+				return err
 			}
 			if _, err := io.Copy(part, file); err != nil {
 				_ = file.Close()
-				return nil, "", err
+				return err
 			}
 			_ = file.Close()
-		} else {
-			if err := mw.WriteField(f.Key, f.Value); err != nil {
-				return nil, "", err
+
+		case pf.isTextFile:
+			file, err := os.Open(pf.value)
+			if err != nil {
+				return fmt.Errorf("open form file %s: %w", pf.value, err)
+			}
+			var part io.Writer
+			if pf.contentType != "" {
+				h := make(textproto.MIMEHeader)
+				h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"`, escapeQuotes.Replace(pf.key)))
+				h.Set("Content-Type", pf.contentType)
+				part, err = mw.CreatePart(h)
+			} else {
+				part, err = mw.CreateFormField(pf.key)
+			}
+			if err != nil {
+				_ = file.Close()
+				return err
+			}
+			if _, err := io.Copy(part, file); err != nil {
+				_ = file.Close()
+				return err
+			}
+			_ = file.Close()
+
+		default:
+			if pf.contentType != "" {
+				h := make(textproto.MIMEHeader)
+				h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"`, escapeQuotes.Replace(pf.key)))
+				h.Set("Content-Type", pf.contentType)
+				part, err := mw.CreatePart(h)
+				if err != nil {
+					return err
+				}
+				if _, err := io.WriteString(part, pf.value); err != nil {
+					return err
+				}
+			} else if err := mw.WriteField(pf.key, pf.value); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+// streamMultipart streams multipart form-data via io.Pipe in O(1) RAM (no buffering huge files).
+func streamMultipart(fields []FormField) (io.Reader, string) {
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	ct := mw.FormDataContentType()
+	go func() {
+		if err := writeMultipartParts(mw, fields); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.CloseWithError(mw.Close())
+	}()
+	return pr, ct
+}
+
+func buildMultipartBuffered(fields []FormField, maxBytes int64) ([]byte, string, error) {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := writeMultipartParts(mw, fields); err != nil {
+		return nil, "", err
 	}
 	if err := mw.Close(); err != nil {
 		return nil, "", err
 	}
+	if int64(buf.Len()) > maxBytes {
+		return nil, "", fmt.Errorf("multipart body exceeds %d byte retry buffer limit; disable --retry for large uploads", maxBytes)
+	}
 	return buf.Bytes(), mw.FormDataContentType(), nil
-}
-
-type savedCookie struct {
-	URL     string         `json:"url"`
-	Cookies []*http.Cookie `json:"cookies"`
-}
-
-type cookieStore struct {
-	mu      sync.Mutex
-	byURL   map[string][]*http.Cookie
-	changed bool
-}
-
-func loadCookieFile(jar *cookiejar.Jar, path string, redactor *security.Redactor) *cookieStore {
-	cs := &cookieStore{byURL: make(map[string][]*http.Cookie)}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return cs
-	}
-	var entries []savedCookie
-	if err := json.Unmarshal(data, &entries); err != nil {
-		return cs
-	}
-	now := time.Now()
-	for _, e := range entries {
-		u, err := url.Parse(e.URL)
-		if err != nil {
-			continue
-		}
-		var live []*http.Cookie
-		for _, ck := range e.Cookies {
-			if ck == nil {
-				continue
-			}
-			if !ck.Expires.IsZero() && ck.Expires.Before(now) {
-				continue
-			}
-			live = append(live, ck)
-			if redactor != nil && len(ck.Value) >= 6 {
-				redactor.Register("COOKIE_"+strings.ToUpper(ck.Name), ck.Value)
-			}
-		}
-		if len(live) > 0 {
-			cs.byURL[e.URL] = live
-			jar.SetCookies(u, live)
-		}
-	}
-	return cs
-}
-
-func (cs *cookieStore) record(u *url.URL, incoming []*http.Cookie) {
-	if cs == nil || u == nil || len(incoming) == 0 {
-		return
-	}
-	origin := u.Scheme + "://" + u.Host
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cur := cs.byURL[origin]
-	byKey := make(map[string]*http.Cookie, len(cur))
-	for _, c := range cur {
-		byKey[c.Name+"|"+c.Path] = c
-	}
-	now := time.Now()
-	for _, c := range incoming {
-		if c == nil {
-			continue
-		}
-		key := c.Name + "|" + c.Path
-		if c.MaxAge < 0 || (!c.Expires.IsZero() && c.Expires.Before(now)) {
-			delete(byKey, key)
-		} else {
-			cp := *c
-			if cp.MaxAge > 0 && cp.Expires.IsZero() {
-				cp.Expires = now.Add(time.Duration(cp.MaxAge) * time.Second)
-			}
-			byKey[key] = &cp
-		}
-	}
-	if len(byKey) == 0 {
-		delete(cs.byURL, origin)
-	} else {
-		list := make([]*http.Cookie, 0, len(byKey))
-		for _, c := range byKey {
-			list = append(list, c)
-		}
-		cs.byURL[origin] = list
-	}
-	cs.changed = true
-}
-
-func (cs *cookieStore) save(path string) error {
-	if cs == nil || !cs.changed {
-		return nil
-	}
-	cs.mu.Lock()
-	out := make([]savedCookie, 0, len(cs.byURL))
-	for k, v := range cs.byURL {
-		if len(v) > 0 {
-			out = append(out, savedCookie{URL: k, Cookies: v})
-		}
-	}
-	cs.mu.Unlock()
-
-	b, err := json.Marshal(out)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".pulse-cookies-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 func parseRetryAfter(val string) time.Duration {

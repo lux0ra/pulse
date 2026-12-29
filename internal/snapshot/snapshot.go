@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"github.com/lux0ra/pulse/internal/fsutil"
 )
 
 const DefaultFile = ".pulse/snapshots.json"
@@ -64,41 +65,11 @@ func (s *Store) Check(key, schema string, update bool) (ok bool, msg string, err
 }
 
 func (s *Store) save() error {
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".pulse-snap-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fsutil.AtomicWriteFile(s.path, append(b, '\n'), 0o644)
 }
 
 // KeyFromRequest builds a deterministic, host-scoped snapshot key like "GET:api.example.com/v1/users".

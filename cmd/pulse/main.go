@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/mattn/go-isatty"
 
 	"github.com/lux0ra/pulse/internal/agent"
 	"github.com/lux0ra/pulse/internal/shrink"
@@ -12,7 +16,7 @@ import (
 )
 
 var (
-	version = "1.4.0"
+	version = "1.5.0"
 	commit  = "local"
 )
 
@@ -37,13 +41,21 @@ func run(args []string) int {
 		return cmdRequest(http.MethodHead, append([]string{"--headers", "all"}, args[1:]...))
 	}
 
+	// `pulse -v` alone prints version; `pulse -v https://...` runs a verbose trace request (curl parity).
+	if (args[0] == "-v" || args[0] == "-V") && len(args) > 1 && args[0] == "-v" {
+		return cmdRequest("", args)
+	}
+
 	cmd := strings.ToLower(args[0])
 	switch cmd {
-	case "-v", "--version", "version":
+	case "-v", "-V", "--version", "version":
 		fmt.Printf("pulse %s (%s)\n", version, commit)
 		return agent.ExitOK
 	case "--help-agent":
 		fmt.Println(agent.HelpAgent())
+		return agent.ExitOK
+	case "--help-agent=full":
+		fmt.Println(agent.HelpAgentFull())
 		return agent.ExitOK
 	case "-h", "--help", "help":
 		printHelp()
@@ -107,9 +119,51 @@ func run(args []string) int {
 		if strings.HasPrefix(args[0], "ws://") || strings.HasPrefix(args[0], "wss://") {
 			return cmdWS(args)
 		}
+		// Route top-level curl-style flags (e.g. `pulse -X POST https://...`, `pulse -sSL https://...`, `pulse -H ... URL`)
+		// straight into cmdRequest for seamless curl drop-in parity!
+		if strings.HasPrefix(args[0], "-") && len(args) > 1 {
+			return cmdRequest("", args)
+		}
 		fmt.Fprintf(os.Stderr, "unknown command %q (try: pulse --help-agent)\n", args[0])
 		return agent.ExitUsage
 	}
+}
+
+// expandShortFlags splits combined short curl-style flags (e.g. `-sSLf`, `-fk`, `-XPOST`)
+// while respecting `--` end-of-flags markers and value-taking short flags.
+func expandShortFlags(args []string, valueShorts string) []string {
+	out := make([]string, 0, len(args))
+	stop := false
+	for _, a := range args {
+		if stop || !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") || len(a) <= 2 {
+			if a == "--" {
+				stop = true
+			}
+			out = append(out, a)
+			continue
+		}
+		flags := a[1:]
+		for j := 0; j < len(flags); j++ {
+			ch := flags[j]
+			out = append(out, "-"+string(ch))
+			if strings.IndexByte(valueShorts, ch) >= 0 {
+				if j+1 < len(flags) {
+					out = append(out, flags[j+1:])
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+// parseDurationFlex accepts both Go durations (`5s`, `500ms`) and curl-style bare seconds (`5`, `1.5`).
+func parseDurationFlex(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if secs, err := strconv.ParseFloat(v, 64); err == nil && secs >= 0 {
+		return time.Duration(secs * float64(time.Second)), nil
+	}
+	return time.ParseDuration(v)
 }
 
 func expandEqFlags(args []string) []string {
@@ -150,14 +204,7 @@ func parseHeaderMode(v string) (shrink.HeaderMode, bool) {
 }
 
 func estimateRawResponseTokens(meta store.EntryMeta) int64 {
-	hdrBytes := int64(len(meta.Status) + 12)
-	for k, vals := range meta.Headers {
-		hdrBytes += int64(len(k) + 4)
-		for _, v := range vals {
-			hdrBytes += int64(len(v) + 2)
-		}
-	}
-	return (meta.BodySize + hdrBytes) * 10 / 34
+	return shrink.EstimateRawTokens(meta.BodySize, meta.Headers)
 }
 
 func usageErr(msg string) int {
@@ -166,6 +213,9 @@ func usageErr(msg string) int {
 }
 
 func isTerminal(f *os.File) bool {
+	if isatty.IsTerminal(f.Fd()) || isatty.IsCygwinTerminal(f.Fd()) {
+		return true
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return false

@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type Options struct {
 	Concurrency int
 	Timeout     time.Duration
 	Insecure    bool
+	ProxyURL    string
 }
 
 // Report summarizes latency percentiles, throughput, and status distribution.
@@ -69,7 +71,20 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		opts.Timeout = 10 * time.Second
 	}
 
+	proxyFn := http.ProxyFromEnvironment
+	if opts.ProxyURL != "" {
+		ps := strings.TrimSpace(opts.ProxyURL)
+		if !strings.Contains(ps, "://") {
+			ps = "http://" + ps
+		}
+		pu, err := url.Parse(ps)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy URL: %w", err)
+		}
+		proxyFn = http.ProxyURL(pu)
+	}
 	tr := &http.Transport{
+		Proxy: proxyFn,
 		DialContext: (&net.Dialer{
 			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,

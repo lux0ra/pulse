@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lux0ra/pulse/internal/agent"
 	"github.com/lux0ra/pulse/internal/collection"
@@ -337,8 +338,8 @@ func cmdFromCurl(args []string) int {
 			}
 			inCurlTokens = true
 		}
-		// Allow trailing --yaml / --run / --name after a single quoted curl command argument.
-		if len(cmdPart) == 1 && strings.ContainsAny(cmdPart[0], " \t") {
+		// Allow trailing --yaml / --run / --name after curl args (quoted or unquoted).
+		if len(cmdPart) > 0 {
 			switch a {
 			case "--yaml":
 				asYAML = true
@@ -403,6 +404,31 @@ func cmdFromCurl(args []string) int {
 				hdrs.Set("Content-Type", "application/json")
 			}
 		}
+		var formFields []httpclient.FormField
+		for _, ff := range parsed.FormFields {
+			if k, v, ok := strings.Cut(ff, "="); ok {
+				formFields = append(formFields, httpclient.FormField{Key: k, Value: v})
+			}
+		}
+		resolveMap := make(map[string]string)
+		for _, rs := range parsed.Resolve {
+			if hp, dst, rErr := httpclient.ParseResolveSpec(rs); rErr == nil {
+				resolveMap[hp] = dst
+			}
+		}
+		connectToMap := make(map[string]string)
+		for _, cs := range parsed.ConnectTo {
+			if src, dst, cErr := httpclient.ParseConnectToSpec(cs); cErr == nil {
+				connectToMap[src] = dst
+			}
+		}
+		var timeoutDur, connTimeoutDur time.Duration
+		if parsed.MaxTime != "" {
+			timeoutDur, _ = parseDurationFlex(parsed.MaxTime)
+		}
+		if parsed.ConnectTimeout != "" {
+			connTimeoutDur, _ = parseDurationFlex(parsed.ConnectTimeout)
+		}
 		st, _ := store.Open("")
 		client := httpclient.NewClient()
 		var analysis *shrink.Analysis
@@ -411,9 +437,23 @@ func cmdFromCurl(args []string) int {
 			URL:             parsed.URL,
 			Headers:         hdrs,
 			Body:            bodyReader,
+			FormFields:      formFields,
 			BasicAuth:       parsed.BasicAuth,
 			ProxyURL:        parsed.ProxyURL,
-			FollowRedirects: true,
+			ProxyUser:       parsed.ProxyUser,
+			CookieIn:        parsed.CookieIn,
+			CookieOut:       parsed.CookieOut,
+			Timeout:         timeoutDur,
+			ConnectTimeout:  connTimeoutDur,
+			CertFile:        parsed.CertFile,
+			KeyFile:         parsed.KeyFile,
+			CACertFile:      parsed.CACertFile,
+			UnixSocket:      parsed.UnixSocket,
+			OutputFile:      parsed.OutputFile,
+			Resolve:         resolveMap,
+			ConnectTo:       connectToMap,
+			ForceHTTP1:      parsed.HTTP1,
+			FollowRedirects: parsed.Follow,
 			Insecure:        parsed.Insecure,
 		}, st, redactor, func(meta store.EntryMeta, body io.Reader) error {
 			a, aErr := shrink.Analyze(meta, body, shrink.Options{MaxTokens: 400})
@@ -429,6 +469,9 @@ func cmdFromCurl(args []string) int {
 			st.RecordSavings(estimateRawResponseTokens(res.Meta), int64(shrink.EstimateTokens(out)))
 		}
 		fmt.Println(out)
+		if parsed.Fail && res.Meta.StatusCode >= 400 {
+			return agent.ExitHTTP
+		}
 		return agent.ExitOK
 	}
 	fmt.Println(parsed.ToPulseCommand())

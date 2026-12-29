@@ -17,13 +17,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lux0ra/pulse/internal/fsutil"
 	"github.com/lux0ra/pulse/internal/security"
 )
 
 const (
-	DefaultMaxBytes = 50 * 1024 * 1024 // 50 MB cache cap
-	DefaultMaxAge   = 7 * 24 * time.Hour
-	MaxIndexEntries = 200
+	DefaultMaxBytes  = 50 * 1024 * 1024 // 50 MB cache cap
+	DefaultMaxAge    = 7 * 24 * time.Hour
+	DefaultSchemaTTL = 15 * time.Minute
+	MaxIndexEntries  = 200
+	MaxStoredReqBody = 16 * 1024
 )
 
 // Timings holds phase-level request durations in milliseconds.
@@ -59,6 +62,8 @@ type EntryMeta struct {
 	SHA256      string      `json:"sha256"`
 	Timings     Timings     `json:"timings"`
 	Headers     http.Header `json:"headers"`
+	ReqHeaders  http.Header `json:"req_headers,omitempty"`
+	ReqBody     string      `json:"req_body,omitempty"`
 	Trace       *TraceInfo  `json:"trace,omitempty"`
 	Truncated   bool        `json:"truncated,omitempty"`
 }
@@ -228,14 +233,14 @@ func (ws *WriteSession) Commit(meta EntryMeta) (EntryMeta, error) {
 		return meta, err
 	}
 	metaPath := filepath.Join(ws.store.dir, ws.id+".meta.json")
-	if err := atomicWriteFile(metaPath, metaBytes, 0o600); err != nil {
+	if err := fsutil.AtomicWriteFile(metaPath, metaBytes, 0o600); err != nil {
 		return meta, err
 	}
 
-	ws.store.mu.Lock()
-	ws.store.appendIndexLocked(meta.ID)
-	ws.store.evictLocked()
-	ws.store.mu.Unlock()
+	ws.store.withLock(func() {
+		ws.store.appendIndexLocked(meta.ID)
+		ws.store.evictLocked()
+	})
 	return meta, nil
 }
 
@@ -365,16 +370,21 @@ func (s *Store) Clear() error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		_ = os.Remove(filepath.Join(s.dir, e.Name()))
-	}
-	return nil
+	var retErr error
+	s.withLock(func() {
+		entries, err := os.ReadDir(s.dir)
+		if err != nil {
+			retErr = err
+			return
+		}
+		for _, e := range entries {
+			if e.Name() == ".lock" {
+				continue
+			}
+			_ = os.Remove(filepath.Join(s.dir, e.Name()))
+		}
+	})
+	return retErr
 }
 
 // ClearHistory removes all cached responses and schema cache while preserving token stats.
@@ -382,19 +392,21 @@ func (s *Store) ClearHistory() error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if e.Name() == "stats.json" {
-			continue
+	var retErr error
+	s.withLock(func() {
+		entries, err := os.ReadDir(s.dir)
+		if err != nil {
+			retErr = err
+			return
 		}
-		_ = os.Remove(filepath.Join(s.dir, e.Name()))
-	}
-	return nil
+		for _, e := range entries {
+			if e.Name() == "stats.json" || e.Name() == ".lock" {
+				continue
+			}
+			_ = os.Remove(filepath.Join(s.dir, e.Name()))
+		}
+	})
+	return retErr
 }
 
 // ResetStats resets only cumulative token savings without deleting cached response history.
@@ -402,43 +414,61 @@ func (s *Store) ResetStats() error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	err := os.Remove(filepath.Join(s.dir, "stats.json"))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	return err
+	var retErr error
+	s.withLock(func() {
+		err := os.Remove(filepath.Join(s.dir, "stats.json"))
+		if err != nil && !os.IsNotExist(err) {
+			retErr = err
+		}
+	})
+	return retErr
+}
+
+type schemaRecord struct {
+	Hash   string    `json:"h"`
+	SeenAt time.Time `json:"t"`
 }
 
 // CheckSchemaSeen records the schema hash for endpointKey and reports whether this exact
-// schema was already shown for that endpoint previously (enabling `schema: unchanged (s_xxxx)`).
+// schema was already shown for that endpoint within DefaultSchemaTTL (15 min) so fresh
+// sessions tomorrow always receive the full schema instead of a stale "unchanged" stub.
 func (s *Store) CheckSchemaSeen(endpointKey, schema string) (same bool, hashID string) {
 	if s == nil || endpointKey == "" || schema == "" {
 		return false, ""
 	}
 	sum := sha256.Sum256([]byte(schema))
-	hashID = "s_" + hex.EncodeToString(sum[:2])
+	hashID = "s_" + hex.EncodeToString(sum[:4])
+	now := time.Now().UTC()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	path := filepath.Join(s.dir, "schemas.json")
-	m := make(map[string]string)
-	if raw, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(raw, &m)
-	}
-	if prev, ok := m[endpointKey]; ok && prev == hashID {
-		return true, hashID
-	}
-	if len(m) > 200 {
-		m = make(map[string]string)
-	}
-	m[endpointKey] = hashID
-	if b, err := json.Marshal(m); err == nil {
-		_ = atomicWriteFile(path, b, 0o600)
-	}
-	return false, hashID
+	s.withLock(func() {
+		path := filepath.Join(s.dir, "schemas.json")
+		m := make(map[string]schemaRecord)
+		if raw, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(raw, &m)
+		}
+		if prev, ok := m[endpointKey]; ok && prev.Hash == hashID && !prev.SeenAt.IsZero() && now.Sub(prev.SeenAt) <= DefaultSchemaTTL {
+			prev.SeenAt = now
+			m[endpointKey] = prev
+			same = true
+		} else {
+			// Prune expired entries opportunistically.
+			if len(m) > 200 {
+				for k, v := range m {
+					if v.SeenAt.IsZero() || now.Sub(v.SeenAt) > DefaultSchemaTTL {
+						delete(m, k)
+					}
+				}
+				if len(m) > 200 {
+					m = make(map[string]schemaRecord)
+				}
+			}
+			m[endpointKey] = schemaRecord{Hash: hashID, SeenAt: now}
+		}
+		if b, err := json.Marshal(m); err == nil {
+			_ = fsutil.AtomicWriteFile(path, b, 0o600)
+		}
+	})
+	return same, hashID
 }
 
 // TokenStats tracks cumulative token savings across CLI agent runs and TUI sessions.
@@ -489,19 +519,26 @@ func (s *Store) RecordSavings(rawTokens, pulseTokens int64) TokenStats {
 	if s == nil {
 		return TokenStats{}
 	}
-	if rawTokens < pulseTokens {
-		rawTokens = pulseTokens
-	}
+	var ts TokenStats
+	s.withLock(func() {
+		ts = s.readStatsLocked()
+		ts.Requests++
+		ts.RawTokens += rawTokens
+		ts.PulseTokens += pulseTokens
+		if b, err := json.Marshal(ts); err == nil {
+			_ = fsutil.AtomicWriteFile(filepath.Join(s.dir, "stats.json"), b, 0o600)
+		}
+	})
+	return ts
+}
+
+func (s *Store) withLock(fn func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ts := s.readStatsLocked()
-	ts.Requests++
-	ts.RawTokens += rawTokens
-	ts.PulseTokens += pulseTokens
-	if b, err := json.Marshal(ts); err == nil {
-		_ = atomicWriteFile(filepath.Join(s.dir, "stats.json"), b, 0o600)
-	}
-	return ts
+	_ = fsutil.WithFileLock(filepath.Join(s.dir, ".lock"), func() error {
+		fn()
+		return nil
+	})
 }
 
 func (s *Store) resolveID(ref string) (string, error) {
@@ -581,7 +618,7 @@ func (s *Store) writeIndexLocked(ids []string) {
 	if err != nil {
 		return
 	}
-	_ = atomicWriteFile(s.indexPath(), data, 0o600)
+	_ = fsutil.AtomicWriteFile(s.indexPath(), data, 0o600)
 }
 
 func (s *Store) appendIndexLocked(id string) {
@@ -605,7 +642,7 @@ func (s *Store) evictLocked() {
 	tmpCutoff := time.Now().Add(-1 * time.Hour)
 	for _, e := range entries {
 		name := e.Name()
-		if name == "index.json" || name == "stats.json" || name == "schemas.json" {
+		if name == "index.json" || name == "stats.json" || name == "schemas.json" || name == ".lock" {
 			continue
 		}
 		info, err := e.Info()
@@ -660,41 +697,6 @@ func (s *Store) evictLocked() {
 		}
 		s.writeIndexLocked(kept)
 	}
-}
-
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".pulse-cache-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 func newRefID() string {

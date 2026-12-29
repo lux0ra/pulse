@@ -266,7 +266,7 @@ func cmdInspect(args []string) int {
 		if maxTokSet && maxTokens > 0 {
 			outStr, _ = shrink.TruncateToTokens(outStr, maxTokens, "\n...[truncated]")
 		}
-		fmt.Println(security.StripANSI(outStr))
+		fmt.Println(security.WrapUntrusted(outStr, security.NewNonce()))
 		return agent.ExitOK
 	}
 

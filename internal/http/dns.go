@@ -23,7 +23,8 @@ type DNSResult struct {
 	TXT      []string `json:"txt,omitempty"`
 }
 
-// ParseResolveSpec parses curl-compatible `--resolve host:port:addr` (supporting IPv6 targets like `host:443:[::1]`).
+// ParseResolveSpec parses curl-compatible `--resolve host:port:addr` (supporting wildcards
+// like `*.example.com:443:127.0.0.1`, comma IP lists `1.2.3.4,5.6.7.8`, and IPv6 targets like `host:443:[::1]`).
 func ParseResolveSpec(spec string) (hostPort, targetAddr string, err error) {
 	spec = strings.TrimSpace(spec)
 	first := strings.IndexByte(spec, ':')
@@ -38,11 +39,111 @@ func ParseResolveSpec(spec string) (hostPort, targetAddr string, err error) {
 	}
 	port := strings.TrimSpace(rest[:second])
 	addr := strings.TrimSpace(rest[second+1:])
+	if comma := strings.IndexByte(addr, ','); comma > 0 {
+		addr = strings.TrimSpace(addr[:comma])
+	}
 	addr = strings.Trim(addr, "[]")
 	if host == "" || port == "" || addr == "" {
 		return "", "", fmt.Errorf("invalid --resolve %q (want host:port:ip)", spec)
 	}
 	return net.JoinHostPort(host, port), net.JoinHostPort(addr, port), nil
+}
+
+// ParseConnectToSpec parses curl-compatible `--connect-to HOST1:PORT1:HOST2:PORT2`.
+// Empty HOST1 or PORT1 act as wildcards (`*`).
+func ParseConnectToSpec(spec string) (srcHostPort, dstHostPort string, err error) {
+	spec = strings.TrimSpace(spec)
+	parts := splitConnectToParts(spec)
+	if len(parts) != 4 {
+		return "", "", fmt.Errorf("invalid --connect-to %q (want host1:port1:host2:port2)", spec)
+	}
+	h1 := strings.ToLower(strings.TrimSpace(parts[0]))
+	p1 := strings.TrimSpace(parts[1])
+	h2 := strings.Trim(strings.TrimSpace(parts[2]), "[]")
+	p2 := strings.TrimSpace(parts[3])
+	if h1 == "" {
+		h1 = "*"
+	}
+	if p1 == "" {
+		p1 = "*"
+	}
+	if h2 == "" && p2 == "" {
+		return "", "", fmt.Errorf("invalid --connect-to %q: empty destination", spec)
+	}
+	return h1 + ":" + p1, h2 + ":" + p2, nil
+}
+
+func splitConnectToParts(s string) []string {
+	var parts []string
+	var cur strings.Builder
+	inBracket := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '[' {
+			inBracket = true
+		} else if c == ']' {
+			inBracket = false
+		}
+		if c == ':' && !inBracket && len(parts) < 3 {
+			parts = append(parts, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	parts = append(parts, cur.String())
+	return parts
+}
+
+// LookupResolve finds an override for addr (host:port) in resolveMap supporting exact match and `*.domain` / `*` wildcards.
+func LookupResolve(resolveMap map[string]string, addr string) (string, bool) {
+	if len(resolveMap) == 0 {
+		return "", false
+	}
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", false
+	}
+	lh := strings.ToLower(h)
+	if v, ok := resolveMap[net.JoinHostPort(lh, p)]; ok {
+		return v, true
+	}
+	if v, ok := resolveMap[net.JoinHostPort("*", p)]; ok {
+		return v, true
+	}
+	// Wildcard parent domain: *.example.com:443
+	if dot := strings.IndexByte(lh, '.'); dot > 0 && dot < len(lh)-1 {
+		if v, ok := resolveMap[net.JoinHostPort("*"+lh[dot:], p)]; ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// LookupConnectTo applies curl-style `--connect-to` host1:port1 -> host2:port2 remapping.
+func LookupConnectTo(connectTo map[string]string, addr string) (string, bool) {
+	if len(connectTo) == 0 {
+		return "", false
+	}
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", false
+	}
+	lh := strings.ToLower(h)
+	keys := []string{lh + ":" + p, lh + ":*", "*:" + p, "*:*"}
+	for _, k := range keys {
+		if dst, ok := connectTo[k]; ok {
+			dh, dp, _ := strings.Cut(dst, ":")
+			if dh == "" {
+				dh = h
+			}
+			if dp == "" {
+				dp = p
+			}
+			return net.JoinHostPort(dh, dp), true
+		}
+	}
+	return "", false
 }
 
 // NormalizeDNSServer ensures a DNS server string has a port (default :53).
@@ -97,6 +198,14 @@ func SanitizeAcceptEncoding(val string) string {
 
 // LookupDNS queries A, AAAA, CNAME, MX, NS, and TXT records concurrently for a domain.
 func LookupDNS(ctx context.Context, domain, dnsServer string) (*DNSResult, error) {
+	return LookupDNSWithTimeout(ctx, domain, dnsServer, 8*time.Second)
+}
+
+// LookupDNSWithTimeout queries DNS records with a configurable timeout.
+func LookupDNSWithTimeout(ctx context.Context, domain, dnsServer string, timeout time.Duration) (*DNSResult, error) {
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
 	domain = strings.TrimSpace(domain)
 	domain = strings.TrimPrefix(domain, "https://")
 	domain = strings.TrimPrefix(domain, "http://")
@@ -120,7 +229,7 @@ func LookupDNS(ctx context.Context, domain, dnsServer string) (*DNSResult, error
 	}
 
 	t0 := time.Now()
-	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	qCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var (
@@ -240,8 +349,8 @@ func (d *DNSResult) FormatCompact() string {
 			shown = shown[:6]
 		}
 		for i, t := range shown {
-			if len(t) > 100 {
-				t = t[:97] + "..."
+			if len(t) > 200 {
+				t = safeUTF8Truncate(t, 197) + "..."
 			}
 			prefix := "TXT:   "
 			if i > 0 {
@@ -254,4 +363,15 @@ func (d *DNSResult) FormatCompact() string {
 		}
 	}
 	return b.String()
+}
+
+func safeUTF8Truncate(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
 }

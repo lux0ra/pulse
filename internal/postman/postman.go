@@ -64,6 +64,10 @@ type pmBody struct {
 	Raw        string       `json:"raw"`
 	URLEncoded []pmKeyValue `json:"urlencoded"`
 	FormData   []pmKeyValue `json:"formdata"`
+	GraphQL    *struct {
+		Query     string `json:"query"`
+		Variables string `json:"variables"`
+	} `json:"graphql"`
 }
 
 type pmKeyValue struct {
@@ -258,11 +262,7 @@ func convertRequest(name string, req *pmRequest, events []pmEvent, red *security
 	if method == "" {
 		method = http.MethodGet
 	}
-	rawURL := parsePostmanURL(req.URL)
-	// Preserve {{var}} placeholders while redacting raw credentials/tokens in URL.
-	if !strings.Contains(rawURL, "{{") {
-		rawURL = red.RedactURL(rawURL)
-	}
+	rawURL := red.RedactURL(parsePostmanURL(req.URL))
 
 	headers := make(map[string]string)
 	for _, h := range req.Header {
@@ -279,21 +279,49 @@ func convertRequest(name string, req *pmRequest, events []pmEvent, red *security
 	if req.Auth != nil {
 		if k, v := authToHeader(req.Auth); k != "" {
 			headers[k] = v
+		} else if strings.EqualFold(req.Auth.Type, "apikey") && strings.EqualFold(extractAuthField(req.Auth.APIKey, "in"), "query") {
+			qk := extractAuthField(req.Auth.APIKey, "key")
+			if qk != "" {
+				qv := extractAuthField(req.Auth.APIKey, "value")
+				if qv == "" || !isPlaceholder(qv) {
+					qv = "{{" + strings.ToUpper(strings.ReplaceAll(qk, "-", "_")) + "}}"
+				}
+				sep := "?"
+				if strings.Contains(rawURL, "?") {
+					sep = "&"
+				}
+				rawURL += sep + url.QueryEscape(qk) + "=" + qv
+			}
 		}
 	}
 
 	var body any
+	var formMap map[string]string
 	if req.Body != nil {
 		switch strings.ToLower(req.Body.Mode) {
 		case "raw":
 			raw := strings.TrimSpace(req.Body.Raw)
 			if raw != "" {
-				// Parse valid JSON objects/arrays into native YAML maps for readability!
+				// Parse valid JSON objects/arrays into native YAML maps and mask sensitive fields.
 				var parsed any
 				if json.Unmarshal([]byte(raw), &parsed) == nil {
-					body = parsed
+					body = redactPMJSONSecrets(parsed)
 				} else {
 					body = raw
+				}
+			}
+		case "graphql":
+			if req.Body.GraphQL != nil && strings.TrimSpace(req.Body.GraphQL.Query) != "" {
+				gqlMap := map[string]any{"query": req.Body.GraphQL.Query}
+				if vs := strings.TrimSpace(req.Body.GraphQL.Variables); vs != "" {
+					var vars any
+					if json.Unmarshal([]byte(vs), &vars) == nil {
+						gqlMap["variables"] = redactPMJSONSecrets(vars)
+					}
+				}
+				body = gqlMap
+				if headers["Content-Type"] == "" {
+					headers["Content-Type"] = "application/json"
 				}
 			}
 		case "urlencoded":
@@ -311,7 +339,7 @@ func convertRequest(name string, req *pmRequest, events []pmEvent, red *security
 				}
 			}
 		case "formdata":
-			m := make(map[string]any)
+			m := make(map[string]string)
 			for _, kv := range req.Body.FormData {
 				if kv.Disabled || kv.Key == "" {
 					continue
@@ -323,7 +351,7 @@ func convertRequest(name string, req *pmRequest, events []pmEvent, red *security
 				}
 			}
 			if len(m) > 0 {
-				body = m
+				formMap = m
 			}
 		}
 	}
@@ -353,6 +381,7 @@ func convertRequest(name string, req *pmRequest, events []pmEvent, red *security
 		URL:     rawURL,
 		Headers: headers,
 		Body:    body,
+		Form:    formMap,
 		Assert:  assertSpec,
 	}
 }
@@ -472,6 +501,31 @@ func extractAuthField(raw json.RawMessage, key string) string {
 		}
 	}
 	return ""
+}
+
+func redactPMJSONSecrets(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if security.IsSensitiveKey(k) {
+				if s, ok := val.(string); ok && s != "" && !isPlaceholder(s) {
+					out[k] = "{{" + strings.ToUpper(strings.ReplaceAll(k, "-", "_")) + "}}"
+					continue
+				}
+			}
+			out[k] = redactPMJSONSecrets(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, el := range x {
+			out[i] = redactPMJSONSecrets(el)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func isPlaceholder(s string) bool {

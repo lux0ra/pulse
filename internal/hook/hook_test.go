@@ -77,6 +77,10 @@ func TestCheckCommandBlocksAPICurlAndAllowsLegitUses(t *testing.T) {
 	}{
 		{`curl https://api.example.com/users`, "pulse GET https://api.example.com/users"},
 		{`curl -sS -X POST https://api.example.com/items -H "Accept: application/json" -d '{"a":1}'`, "pulse POST https://api.example.com/items"},
+		{`curl -XPOST https://api.example.com/items -H"Content-Type: application/json"`, "pulse POST https://api.example.com/items"},
+		{`curl localhost:8080/api/health`, "pulse GET localhost:8080/api/health"},
+		{`OUT=$(curl -s https://api.example.com/v1)`, "pulse GET https://api.example.com/v1"},
+		{`curl -s https://api.example.com/v1 | python3 -m json.tool`, "pulse GET https://api.example.com/v1"},
 		{`cd /tmp && curl -i https://httpbin.org/get | jq '.url'`, "pulse GET https://httpbin.org/get"},
 	}
 	for _, tc := range shouldBlock {
@@ -95,6 +99,8 @@ func TestCheckCommandBlocksAPICurlAndAllowsLegitUses(t *testing.T) {
 		`curl -L https://example.com/file.tar.gz -o /tmp/file.tar.gz`,
 		`curl -LO https://example.com/archive.zip`,
 		`curl --version`,
+		`curl --http3 https://cloudflare.com`,
+		"cat <<'EOF' > script.sh\ncurl -sf https://api.example.com/health\nEOF",
 		`curl https://api.example.com/users # pulse:allow-curl`,
 		`PULSE_ALLOW_CURL=1 curl https://api.example.com/users`,
 		`git status && go test ./...`,

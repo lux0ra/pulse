@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -78,6 +79,7 @@ func (c *Client) DoPaginated(
 
 	out := &PaginateResult{}
 	seen := make(map[string]bool)
+	originRef := origParsed
 
 	for page := 1; page <= maxPages; page++ {
 		if seen[curURL] {
@@ -89,10 +91,20 @@ func (c *Client) DoPaginated(
 		pageReq.URL = curURL
 		pageReq.Query = nil // already merged into curURL
 
+		var rawLinkHeaders []string
+		prevOnRaw := pageReq.OnRawHeaders
+		pageReq.OnRawHeaders = func(h http.Header) {
+			rawLinkHeaders = append([]string(nil), h.Values("Link")...)
+			if prevOnRaw != nil {
+				prevOnRaw(h)
+			}
+		}
+
 		var bodyBuf bytes.Buffer
+		capW := &capLimitWriter{w: &bodyBuf, max: 4 * 1024 * 1024}
 		var analysis *shrink.Analysis
 		res, err := c.Do(ctx, pageReq, st, redactor, func(meta store.EntryMeta, body io.Reader) error {
-			tee := io.TeeReader(body, &capLimitWriter{w: &bodyBuf, max: 4 * 1024 * 1024})
+			tee := io.TeeReader(body, capW)
 			a, aErr := shrink.Analyze(meta, tee, shrink.Options{MaxTokens: 300})
 			analysis = a
 			return aErr
@@ -117,11 +129,26 @@ func (c *Client) DoPaginated(
 		baseForNext := curURL
 		if res.FinalURL != "" {
 			baseForNext = res.FinalURL
+			if page == 1 {
+				if fp, pErr := url.Parse(res.FinalURL); pErr == nil {
+					originRef = fp
+				}
+			}
 		}
 
-		// Extract items and next page URL/cursor from JSON or all Link headers.
-		nextURL := extractLinkNext(res.Meta.Headers.Values("Link"), baseForNext)
-		items, jsonNext := extractJSONPage(bodyBuf.Bytes(), baseForNext)
+		// Extract items and next page URL/cursor from JSON or unredacted raw Link headers
+		// so signed/tokenized pagination links (?page_token=..., ?sig=...) aren't mangled into REDACTED.
+		linkVals := rawLinkHeaders
+		if len(linkVals) == 0 {
+			linkVals = res.Meta.Headers.Values("Link")
+		}
+		nextURL := extractLinkNext(linkVals, baseForNext)
+		fromLink := nextURL != ""
+		if capW.truncated {
+			out.StopReason = fmt.Sprintf("stopped: page %d exceeded 4MB pagination parse buffer", page)
+			break
+		}
+		items, jsonNext := extractJSONPage(bodyBuf.Bytes(), baseForNext, req.CursorParam)
 		if len(items) > 0 {
 			out.ItemCount += len(items)
 			if len(out.MergedItems) < 500 {
@@ -142,9 +169,15 @@ func (c *Client) DoPaginated(
 
 		// Security: never carry credentials to a different origin or HTTPS->HTTP downgrade!
 		nextParsed, pErr := url.Parse(nextURL)
-		if pErr != nil || !sameOrigin(origParsed, nextParsed) {
+		if pErr != nil || !sameOrigin(originRef, nextParsed) {
 			out.StopReason = "stopped: cross-origin pagination link blocked"
 			break
+		}
+		// RFC 5988 Link rel="next" following a POST should fetch subsequent pages with GET and no body.
+		if fromLink && strings.EqualFold(req.Method, http.MethodPost) {
+			req.Method = http.MethodGet
+			req.Body = nil
+			req.BodyBytes = nil
 		}
 		curURL = nextURL
 	}
@@ -215,12 +248,29 @@ func splitLinkHeader(hdr string) []string {
 	return parts
 }
 
-func extractJSONPage(raw []byte, curURL string) (items []any, nextURL string) {
+func extractJSONPage(raw []byte, curURL, cursorParam string) (items []any, nextURL string) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
 		return nil, ""
+	}
+	pickParam := func(field string) string {
+		if cursorParam != "" {
+			return cursorParam
+		}
+		switch field {
+		case "endCursor", "end_cursor":
+			return "after"
+		case "nextPageToken":
+			return "pageToken"
+		case "next_page_token":
+			return "page_token"
+		case "starting_after":
+			return "starting_after"
+		default:
+			return "cursor"
+		}
 	}
 	switch v := root.(type) {
 	case []any:
@@ -240,9 +290,9 @@ func extractJSONPage(raw []byte, curURL string) (items []any, nextURL string) {
 				return items, resolveRelative(curURL, s)
 			}
 		}
-		for _, k := range []string{"next_cursor", "nextCursor", "cursor", "end_cursor"} {
+		for _, k := range []string{"next_cursor", "nextCursor", "cursor", "end_cursor", "endCursor", "nextPageToken", "next_page_token", "starting_after"} {
 			if s, ok := v[k].(string); ok && s != "" {
-				return items, setQueryParam(curURL, "cursor", s)
+				return items, setQueryParam(curURL, pickParam(k), s)
 			}
 		}
 		for _, pk := range []string{"pagination", "paging", "meta", "page_info", "pageInfo"} {
@@ -255,9 +305,9 @@ func extractJSONPage(raw []byte, curURL string) (items []any, nextURL string) {
 						return items, resolveRelative(curURL, s)
 					}
 				}
-				for _, k := range []string{"next_cursor", "nextCursor", "endCursor"} {
+				for _, k := range []string{"next_cursor", "nextCursor", "endCursor", "end_cursor", "nextPageToken", "next_page_token"} {
 					if s, ok := pm[k].(string); ok && s != "" {
-						return items, setQueryParam(curURL, "cursor", s)
+						return items, setQueryParam(curURL, pickParam(k), s)
 					}
 				}
 			}
@@ -299,8 +349,9 @@ func setQueryParam(rawURL, key, val string) string {
 }
 
 type capLimitWriter struct {
-	w   *bytes.Buffer
-	max int
+	w         *bytes.Buffer
+	max       int
+	truncated bool
 }
 
 func (c *capLimitWriter) Write(p []byte) (int, error) {
@@ -308,9 +359,12 @@ func (c *capLimitWriter) Write(p []byte) (int, error) {
 	if rem > 0 {
 		if len(p) > rem {
 			c.w.Write(p[:rem])
+			c.truncated = true
 		} else {
 			c.w.Write(p)
 		}
+	} else if len(p) > 0 {
+		c.truncated = true
 	}
 	return len(p), nil
 }

@@ -21,7 +21,10 @@ type HeaderKV struct {
 	Value string `json:"value"`
 }
 
-const maxSignalHeaderValLen = 80
+const (
+	maxSignalHeaderValLen     = 80
+	maxSignalHeaderLongValLen = 160
+)
 
 var signalHeaderExact = map[string]bool{
 	"location":                    true,
@@ -30,10 +33,17 @@ var signalHeaderExact = map[string]bool{
 	"allow":                       true,
 	"link":                        true,
 	"content-disposition":         true,
+	"content-range":               true,
+	"etag":                        true,
 	"deprecation":                 true,
 	"sunset":                      true,
 	"x-ratelimit-remaining":       true,
+	"x-ratelimit-reset":           true,
 	"ratelimit-remaining":         true,
+	"x-request-id":                true,
+	"traceparent":                 true,
+	"x-cache":                     true,
+	"cf-cache-status":             true,
 	"access-control-allow-origin": true,
 	"x-total-count":               true,
 	"x-next-page":                 true,
@@ -63,8 +73,12 @@ func FilterHeaders(h http.Header, mode HeaderMode) ([]HeaderKV, int) {
 			continue
 		}
 		if isSignalHeader(lk, val) {
-			if len(val) > maxSignalHeaderValLen {
-				val = safeUTF8Slice(val, maxSignalHeaderValLen-3) + "..."
+			limit := maxSignalHeaderValLen
+			if lk == "link" || lk == "location" || lk == "www-authenticate" {
+				limit = maxSignalHeaderLongValLen
+			}
+			if len(val) > limit {
+				val = safeUTF8Slice(val, limit-3) + "..."
 			}
 			kept = append(kept, HeaderKV{Key: lk, Value: val})
 		} else {

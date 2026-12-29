@@ -33,6 +33,20 @@ func cmdGraphQL(args []string) int {
 		headers    = make(http.Header)
 		maxTokens  = 500
 		insecure   = false
+		basicAuth  string
+		proxyURL   string
+		certFile   string
+		keyFile    string
+		caCertFile string
+		cookieFile string
+		timeout    = httpclient.DefaultTimeout
+		retries    int
+		pickExpr   string
+		envName    string
+		cliVars    = make(map[string]string)
+		jsonOut    bool
+		failHTTP   bool
+		traceOut   bool
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -62,6 +76,84 @@ func cmdGraphQL(args []string) int {
 				return usageErr("invalid header (want 'Key: Value'): " + v)
 			}
 			headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
+		case a == "-u" || a == "--user":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			basicAuth = v
+		case a == "-x" || a == "--proxy":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			proxyURL = v
+		case a == "--cert":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --cert")
+			}
+			certFile = v
+		case a == "--key":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --key")
+			}
+			keyFile = v
+		case a == "--cacert":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --cacert")
+			}
+			caCertFile = v
+		case a == "-b" || a == "--cookies":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			cookieFile = v
+		case a == "--timeout" || a == "-m":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			d, err := parseDurationFlex(v)
+			if err != nil {
+				return usageErr("invalid " + a)
+			}
+			timeout = d
+		case a == "--retry":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --retry")
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return usageErr("invalid --retry")
+			}
+			retries = n
+		case a == "--pick":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --pick")
+			}
+			pickExpr = v
+		case a == "--env":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --env")
+			}
+			envName = v
+		case a == "--var":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --var")
+			}
+			k, val, ok := strings.Cut(v, "=")
+			if !ok {
+				return usageErr("invalid --var (want key=val): " + v)
+			}
+			cliVars[k] = val
 		case a == "--max-tokens":
 			v, ok := nextVal()
 			if !ok {
@@ -74,6 +166,12 @@ func cmdGraphQL(args []string) int {
 			maxTokens = n
 		case a == "-k" || a == "--insecure":
 			insecure = true
+		case a == "--json":
+			jsonOut = true
+		case a == "-f" || a == "--fail":
+			failHTTP = true
+		case a == "-v" || a == "--trace":
+			traceOut = true
 		case strings.HasPrefix(a, "-"):
 			return usageErr("unknown flag: " + a)
 		default:
@@ -102,15 +200,26 @@ func cmdGraphQL(args []string) int {
 	if strings.TrimSpace(queryStr) == "" {
 		return usageErr("provide a GraphQL query or pass --introspect")
 	}
+	redactor := security.NewRedactor()
+	vars := security.LoadEnv(".", envName, redactor)
+	for k, v := range cliVars {
+		vars[k] = v
+		if security.IsSensitiveKey(k) {
+			redactor.Register(k, v)
+		}
+	}
+	rawURL = collection.Interpolate(rawURL, vars)
+	basicAuth = collection.Interpolate(basicAuth, vars)
+	if !introspect {
+		queryStr = collection.Interpolate(queryStr, vars)
+		varsJSON = collection.Interpolate(varsJSON, vars)
+	}
 	payload, err := graphql.BuildPayload(queryStr, varsJSON)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return agent.ExitUsage
 	}
 	headers.Set("Content-Type", "application/json")
-	redactor := security.NewRedactor()
-	vars := security.LoadEnv(".", "", redactor)
-	rawURL = collection.Interpolate(rawURL, vars)
 	for k, vals := range headers {
 		for i, v := range vals {
 			vals[i] = collection.Interpolate(v, vars)
@@ -133,14 +242,22 @@ func cmdGraphQL(args []string) int {
 		URL:             rawURL,
 		Headers:         headers,
 		Body:            bytes.NewReader(payload),
+		BasicAuth:       basicAuth,
+		ProxyURL:        proxyURL,
+		CertFile:        certFile,
+		KeyFile:         keyFile,
+		CACertFile:      caCertFile,
+		CookieIn:        cookieFile,
+		Timeout:         timeout,
+		Retries:         retries,
 		FollowRedirects: true,
 		Insecure:        insecure,
 	}, st, redactor, func(meta store.EntryMeta, body io.Reader) error {
 		if introspect {
-			_, rErr := io.Copy(&rawBuf, io.LimitReader(body, 8*1024*1024))
+			_, rErr := io.Copy(&rawBuf, io.LimitReader(body, 32*1024*1024))
 			return rErr
 		}
-		an, anErr := shrink.Analyze(meta, body, shrink.Options{MaxTokens: maxTokens})
+		an, anErr := shrink.Analyze(meta, body, shrink.Options{MaxTokens: maxTokens, Pick: pickExpr})
 		analysis = an
 		return anErr
 	})
@@ -153,7 +270,7 @@ func cmdGraphQL(args []string) int {
 		compact, err := graphql.CompactIntrospection(rawBuf.Bytes())
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "introspection parse error:", security.StripANSI(redactor.RedactString(err.Error())))
-			return 1
+			return agent.ExitHTTP
 		}
 		if maxTokens > 0 {
 			compact, _ = shrink.TruncateToTokens(compact, maxTokens, "\n...[truncated]")
@@ -165,11 +282,18 @@ func cmdGraphQL(args []string) int {
 		return agent.ExitOK
 	}
 
-	out := redactor.RedactString(agent.FormatResponse(res.Meta, analysis, agent.FormatOptions{MaxTokens: maxTokens}))
+	out := redactor.RedactString(agent.FormatResponse(res.Meta, analysis, agent.FormatOptions{
+		MaxTokens: maxTokens,
+		JSONOut:   jsonOut,
+		Trace:     traceOut,
+	}))
 	if st != nil {
 		st.RecordSavings(estimateRawResponseTokens(res.Meta), int64(shrink.EstimateTokens(out)))
 	}
 	fmt.Println(out)
+	if failHTTP && res.Meta.StatusCode >= 400 {
+		return agent.ExitHTTP
+	}
 	return agent.ExitOK
 }
 
@@ -177,12 +301,13 @@ func cmdLoad(args []string) int {
 	args = expandEqFlags(args)
 	var (
 		rawURL      string
-		method      = http.MethodGet
+		method      = ""
 		requests    = 50
 		concurrency = 5
 		headers     = make(http.Header)
 		bodyBytes   []byte
 		timeout     = 10 * time.Second
+		proxyURL    = ""
 		insecure    = false
 		jsonOut     = false
 	)
@@ -238,14 +363,23 @@ func cmdLoad(args []string) int {
 				return usageErr("missing value for " + a)
 			}
 			bodyBytes = []byte(v)
-		case a == "--timeout":
+			if method == "" {
+				method = http.MethodPost
+			}
+		case a == "-x" || a == "--proxy":
 			v, ok := nextVal()
 			if !ok {
-				return usageErr("missing value for --timeout")
+				return usageErr("missing value for " + a)
 			}
-			d, err := time.ParseDuration(v)
+			proxyURL = v
+		case a == "--timeout" || a == "-m":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			d, err := parseDurationFlex(v)
 			if err != nil {
-				return usageErr("invalid --timeout")
+				return usageErr("invalid " + a)
 			}
 			timeout = d
 		case a == "-k" || a == "--insecure":
@@ -281,6 +415,9 @@ func cmdLoad(args []string) int {
 	if !strings.Contains(rawURL, "://") {
 		rawURL = "https://" + rawURL
 	}
+	if method == "" {
+		method = http.MethodGet
+	}
 	rep, err := load.Run(context.Background(), load.Options{
 		Method:      method,
 		URL:         rawURL,
@@ -290,6 +427,7 @@ func cmdLoad(args []string) int {
 		Concurrency: concurrency,
 		Timeout:     timeout,
 		Insecure:    insecure,
+		ProxyURL:    proxyURL,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(err.Error())))
@@ -310,16 +448,22 @@ func cmdLoad(args []string) int {
 func cmdWS(args []string) int {
 	args = expandEqFlags(args)
 	var (
-		rawURL    string
-		headers   = make(http.Header)
-		sendMsgs  []string
-		maxRecv   = 0
-		waitDur   = 3 * time.Second
-		timeout   = 10 * time.Second
-		maxTokens = 400
-		insecure  = false
-		jsonOut   = false
-		envName   = ""
+		rawURL     string
+		headers    = make(http.Header)
+		sendMsgs   []string
+		maxRecv    = 0
+		waitDur    = 3 * time.Second
+		timeout    = 10 * time.Second
+		maxTokens  = 400
+		insecure   = false
+		jsonOut    = false
+		envName    = ""
+		proxyURL   = ""
+		certFile   = ""
+		keyFile    = ""
+		caCertFile = ""
+		ipVersion  = 0
+		unixSocket = ""
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -393,6 +537,40 @@ func cmdWS(args []string) int {
 				return usageErr("missing value for --env")
 			}
 			envName = v
+		case a == "-x" || a == "--proxy":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			proxyURL = v
+		case a == "--cert":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --cert")
+			}
+			certFile = v
+		case a == "--key":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --key")
+			}
+			keyFile = v
+		case a == "--cacert":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --cacert")
+			}
+			caCertFile = v
+		case a == "--unix-socket":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --unix-socket")
+			}
+			unixSocket = v
+		case a == "-4" || a == "--ipv4":
+			ipVersion = 4
+		case a == "-6" || a == "--ipv6":
+			ipVersion = 6
 		case a == "-k" || a == "--insecure":
 			insecure = true
 		case a == "--json":
@@ -435,6 +613,12 @@ func cmdWS(args []string) int {
 		Wait:       waitDur,
 		Timeout:    timeout,
 		Insecure:   insecure,
+		ProxyURL:   proxyURL,
+		CertFile:   certFile,
+		KeyFile:    keyFile,
+		CACertFile: caCertFile,
+		IPVersion:  ipVersion,
+		UnixSocket: unixSocket,
 	}, redactor)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(err.Error())))
@@ -454,6 +638,7 @@ func cmdDNS(args []string) int {
 	var (
 		domain  string
 		server  string
+		timeout = 8 * time.Second
 		jsonOut bool
 	)
 	for i := 0; i < len(args); i++ {
@@ -465,6 +650,16 @@ func cmdDNS(args []string) int {
 			}
 			i++
 			server = args[i]
+		case a == "--timeout" || a == "-m":
+			if i+1 >= len(args) {
+				return usageErr("missing value for " + a)
+			}
+			i++
+			d, err := parseDurationFlex(args[i])
+			if err != nil {
+				return usageErr("invalid " + a)
+			}
+			timeout = d
 		case a == "--json":
 			jsonOut = true
 		case strings.HasPrefix(a, "@"):
@@ -479,9 +674,9 @@ func cmdDNS(args []string) int {
 		}
 	}
 	if domain == "" {
-		return usageErr("usage: pulse dns <domain> [--server 1.1.1.1] [--json]")
+		return usageErr("usage: pulse dns <domain> [--server 1.1.1.1] [--timeout 5s] [--json]")
 	}
-	res, err := httpclient.LookupDNS(context.Background(), domain, server)
+	res, err := httpclient.LookupDNSWithTimeout(context.Background(), domain, server, timeout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, security.StripANSI(err.Error()))
 		return agent.ExitNetwork

@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lux0ra/pulse/internal/shrink"
 	"github.com/lux0ra/pulse/internal/store"
@@ -14,7 +17,7 @@ import (
 
 // Spec defines declarative assertions for an API response.
 type Spec struct {
-	Status      any               `yaml:"status,omitempty" json:"status,omitempty"` // int (200) or string ("2xx", "200..299")
+	Status      any               `yaml:"status,omitempty" json:"status,omitempty"` // int (200), string ("2xx", "200..299"), or list ([200, 201])
 	MaxMs       int64             `yaml:"max_ms,omitempty" json:"max_ms,omitempty"`
 	Headers     map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
 	Contains    []string          `yaml:"contains,omitempty" json:"contains,omitempty"`
@@ -24,13 +27,21 @@ type Spec struct {
 
 // JSONCheck asserts a property on a JSON path within the response body.
 type JSONCheck struct {
-	Path      string `yaml:"path" json:"path"`
-	Equals    any    `yaml:"equals,omitempty" json:"equals,omitempty"`
-	Contains  string `yaml:"contains,omitempty" json:"contains,omitempty"`
-	Exists    *bool  `yaml:"exists,omitempty" json:"exists,omitempty"`
-	Length    *int   `yaml:"length,omitempty" json:"length,omitempty"`
-	MinLength *int   `yaml:"min_length,omitempty" json:"min_length,omitempty"`
-	Type      string `yaml:"type,omitempty" json:"type,omitempty"`
+	Path        string   `yaml:"path" json:"path"`
+	Equals      any      `yaml:"equals,omitempty" json:"equals,omitempty"`
+	NotEquals   any      `yaml:"not_equals,omitempty" json:"not_equals,omitempty"`
+	Contains    string   `yaml:"contains,omitempty" json:"contains,omitempty"`
+	NotContains string   `yaml:"not_contains,omitempty" json:"not_contains,omitempty"`
+	Matches     string   `yaml:"matches,omitempty" json:"matches,omitempty"`
+	Exists      *bool    `yaml:"exists,omitempty" json:"exists,omitempty"`
+	Length      *int     `yaml:"length,omitempty" json:"length,omitempty"`
+	MinLength   *int     `yaml:"min_length,omitempty" json:"min_length,omitempty"`
+	MaxLength   *int     `yaml:"max_length,omitempty" json:"max_length,omitempty"`
+	GT          *float64 `yaml:"gt,omitempty" json:"gt,omitempty"`
+	GTE         *float64 `yaml:"gte,omitempty" json:"gte,omitempty"`
+	LT          *float64 `yaml:"lt,omitempty" json:"lt,omitempty"`
+	LTE         *float64 `yaml:"lte,omitempty" json:"lte,omitempty"`
+	Type        string   `yaml:"type,omitempty" json:"type,omitempty"`
 }
 
 // Failure describes a single failed assertion in compact machine/agent-friendly form.
@@ -66,14 +77,34 @@ func Evaluate(spec Spec, meta store.EntryMeta, body []byte) []Failure {
 		})
 	}
 
-	for k, want := range spec.Headers {
-		got := strings.Join(meta.Headers.Values(k), ", ")
-		if !strings.Contains(strings.ToLower(got), strings.ToLower(want)) {
-			fails = append(fails, Failure{
-				Check:    "header." + strings.ToLower(k),
-				Expected: strconv.Quote(want),
-				Actual:   strconv.Quote(got),
-			})
+	if len(spec.Headers) > 0 {
+		hKeys := make([]string, 0, len(spec.Headers))
+		for k := range spec.Headers {
+			hKeys = append(hKeys, k)
+		}
+		sort.Strings(hKeys)
+		for _, k := range hKeys {
+			want := spec.Headers[k]
+			vals := meta.Headers.Values(k)
+			if len(vals) == 0 {
+				fails = append(fails, Failure{
+					Check:    "header." + strings.ToLower(k),
+					Expected: strconv.Quote(want),
+					Actual:   "<missing>",
+				})
+				continue
+			}
+			if want == "" {
+				continue
+			}
+			got := strings.Join(vals, ", ")
+			if !strings.Contains(strings.ToLower(got), strings.ToLower(want)) {
+				fails = append(fails, Failure{
+					Check:    "header." + strings.ToLower(k),
+					Expected: strconv.Quote(want),
+					Actual:   strconv.Quote(got),
+				})
+			}
 		}
 	}
 
@@ -165,6 +196,16 @@ func evalJSONCheck(root any, jc JSONCheck) []Failure {
 		}
 	}
 
+	if jc.NotEquals != nil {
+		if jsonEqual(val, jc.NotEquals) {
+			fails = append(fails, Failure{
+				Check:    jc.Path,
+				Expected: "!= " + formatActual(jc.NotEquals),
+				Actual:   formatActual(val),
+			})
+		}
+	}
+
 	if jc.Contains != "" {
 		if val == nil {
 			fails = append(fails, Failure{
@@ -173,7 +214,7 @@ func evalJSONCheck(root any, jc JSONCheck) []Failure {
 				Actual:   "null",
 			})
 		} else {
-			s := fmt.Sprint(val)
+			s := valueAsText(val)
 			if !strings.Contains(s, jc.Contains) {
 				fails = append(fails, Failure{
 					Check:    jc.Path,
@@ -184,7 +225,62 @@ func evalJSONCheck(root any, jc JSONCheck) []Failure {
 		}
 	}
 
-	if jc.Length != nil || jc.MinLength != nil {
+	if jc.NotContains != "" && val != nil {
+		s := valueAsText(val)
+		if strings.Contains(s, jc.NotContains) {
+			fails = append(fails, Failure{
+				Check:    jc.Path,
+				Expected: "not_contains " + strconv.Quote(jc.NotContains),
+				Actual:   strconv.Quote(s),
+			})
+		}
+	}
+
+	if jc.Matches != "" {
+		re, rErr := regexp.Compile(jc.Matches)
+		if rErr != nil {
+			fails = append(fails, Failure{
+				Check:    jc.Path + ".matches",
+				Expected: "valid regex",
+				Actual:   rErr.Error(),
+			})
+		} else {
+			s := valueAsText(val)
+			if !re.MatchString(s) {
+				fails = append(fails, Failure{
+					Check:    jc.Path + ".matches",
+					Expected: "/" + jc.Matches + "/",
+					Actual:   strconv.Quote(s),
+				})
+			}
+		}
+	}
+
+	if jc.GT != nil || jc.GTE != nil || jc.LT != nil || jc.LTE != nil {
+		num, ok := toFloat(val)
+		if !ok {
+			fails = append(fails, Failure{
+				Check:    jc.Path,
+				Expected: "number",
+				Actual:   jsonTypeName(val),
+			})
+		} else {
+			if jc.GT != nil && !(num > *jc.GT) {
+				fails = append(fails, Failure{Check: jc.Path, Expected: fmt.Sprintf(">%g", *jc.GT), Actual: formatActual(val)})
+			}
+			if jc.GTE != nil && !(num >= *jc.GTE) {
+				fails = append(fails, Failure{Check: jc.Path, Expected: fmt.Sprintf(">=%g", *jc.GTE), Actual: formatActual(val)})
+			}
+			if jc.LT != nil && !(num < *jc.LT) {
+				fails = append(fails, Failure{Check: jc.Path, Expected: fmt.Sprintf("<%g", *jc.LT), Actual: formatActual(val)})
+			}
+			if jc.LTE != nil && !(num <= *jc.LTE) {
+				fails = append(fails, Failure{Check: jc.Path, Expected: fmt.Sprintf("<=%g", *jc.LTE), Actual: formatActual(val)})
+			}
+		}
+	}
+
+	if jc.Length != nil || jc.MinLength != nil || jc.MaxLength != nil {
 		n, ok := valueLen(val)
 		if !ok {
 			fails = append(fails, Failure{
@@ -207,9 +303,28 @@ func evalJSONCheck(root any, jc JSONCheck) []Failure {
 					Actual:   strconv.Itoa(n),
 				})
 			}
+			if jc.MaxLength != nil && n > *jc.MaxLength {
+				fails = append(fails, Failure{
+					Check:    jc.Path + ".length",
+					Expected: fmt.Sprintf("<=%d", *jc.MaxLength),
+					Actual:   strconv.Itoa(n),
+				})
+			}
 		}
 	}
 	return fails
+}
+
+func valueAsText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any, []any:
+		if b, err := json.Marshal(x); err == nil {
+			return string(b)
+		}
+	}
+	return fmt.Sprint(v)
 }
 
 func formatActual(v any) string {
@@ -231,6 +346,20 @@ func matchStatus(want any, got int) bool {
 		if n, err := v.Int64(); err == nil {
 			return int64(got) == n
 		}
+	case []any:
+		for _, el := range v {
+			if matchStatus(el, got) {
+				return true
+			}
+		}
+		return false
+	case []int:
+		for _, el := range v {
+			if got == el {
+				return true
+			}
+		}
+		return false
 	case string:
 		s := strings.TrimSpace(strings.ToLower(v))
 		if len(s) == 3 && strings.HasSuffix(s, "xx") && s[0] >= '1' && s[0] <= '5' {
@@ -336,7 +465,7 @@ func valueLen(v any) (int, bool) {
 	case map[string]any:
 		return len(x), true
 	case string:
-		return len(x), true
+		return utf8.RuneCountInString(x), true
 	default:
 		return 0, false
 	}

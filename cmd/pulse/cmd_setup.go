@@ -17,10 +17,19 @@ import (
 
 func cmdMCP(args []string) int {
 	allowOSEnv := false
-	if len(args) > 0 && args[0] == "--allow-env" {
-		allowOSEnv = true
-		args = args[1:]
+	allTools := false
+	var rest []string
+	for _, a := range args {
+		switch a {
+		case "--allow-env":
+			allowOSEnv = true
+		case "--all-tools":
+			allTools = true
+		default:
+			rest = append(rest, a)
+		}
 	}
+	args = rest
 	if len(args) > 0 {
 		binPath := mcp.PulseBinaryPath()
 		targets := mcp.DetectClients("", "")
@@ -85,6 +94,7 @@ func cmdMCP(args []string) int {
 	st, _ := store.Open("")
 	srv := mcp.NewServer(version, st)
 	srv.SetAllowOSEnv(allowOSEnv)
+	srv.SetAllTools(allTools)
 	if err := srv.ServeStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "mcp error:", err)
 		return 1
@@ -106,9 +116,10 @@ func cmdHook(args []string) int {
 		}
 		if res.ClientKind == "cursor" {
 			fmt.Println(hook.FormatCursorDeny(res))
-		} else {
-			fmt.Fprintln(os.Stderr, res.Message)
+			// Cursor beforeShellExecution expects exit 0 with JSON `{"permission":"deny",...}` on stdout.
+			return agent.ExitOK
 		}
+		fmt.Fprintln(os.Stderr, res.Message)
 		return 2
 
 	case "status":

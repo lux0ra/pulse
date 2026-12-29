@@ -12,9 +12,12 @@ const IntrospectionQuery = `{
   __schema {
     queryType { name }
     mutationType { name }
+    subscriptionType { name }
     types {
       kind
       name
+      interfaces { name }
+      possibleTypes { name }
       enumValues { name }
       inputFields {
         name
@@ -54,12 +57,15 @@ func CompactIntrospection(raw []byte) (string, error) {
 		} `json:"errors"`
 		Data struct {
 			Schema struct {
-				QueryType    *struct{ Name string } `json:"queryType"`
-				MutationType *struct{ Name string } `json:"mutationType"`
-				Types        []struct {
-					Kind       string `json:"kind"`
-					Name       string `json:"name"`
-					EnumValues []struct {
+				QueryType        *struct{ Name string } `json:"queryType"`
+				MutationType     *struct{ Name string } `json:"mutationType"`
+				SubscriptionType *struct{ Name string } `json:"subscriptionType"`
+				Types            []struct {
+					Kind          string `json:"kind"`
+					Name          string `json:"name"`
+					Interfaces    []struct{ Name string } `json:"interfaces"`
+					PossibleTypes []struct{ Name string } `json:"possibleTypes"`
+					EnumValues    []struct {
 						Name string `json:"name"`
 					} `json:"enumValues"`
 					InputFields []struct {
@@ -93,13 +99,36 @@ func CompactIntrospection(raw []byte) (string, error) {
 
 	var b strings.Builder
 	b.WriteString("graphql_schema:")
+	var roots []string
+	if resp.Data.Schema.QueryType != nil && resp.Data.Schema.QueryType.Name != "" {
+		roots = append(roots, "query="+resp.Data.Schema.QueryType.Name)
+	}
+	if resp.Data.Schema.MutationType != nil && resp.Data.Schema.MutationType.Name != "" {
+		roots = append(roots, "mutation="+resp.Data.Schema.MutationType.Name)
+	}
+	if resp.Data.Schema.SubscriptionType != nil && resp.Data.Schema.SubscriptionType.Name != "" {
+		roots = append(roots, "subscription="+resp.Data.Schema.SubscriptionType.Name)
+	}
+	if len(roots) > 0 {
+		b.WriteString(" (" + strings.Join(roots, ", ") + ")")
+	}
+	builtinScalars := map[string]bool{"String": true, "Int": true, "Float": true, "Boolean": true, "ID": true}
+	var customScalars []string
 	for _, t := range resp.Data.Schema.Types {
 		if strings.HasPrefix(t.Name, "__") {
 			continue
 		}
 		switch {
 		case len(t.Fields) > 0:
-			fmt.Fprintf(&b, "\n%s %s {", strings.ToLower(t.Kind), t.Name)
+			impl := ""
+			if len(t.Interfaces) > 0 {
+				ifaces := make([]string, 0, len(t.Interfaces))
+				for _, inf := range t.Interfaces {
+					ifaces = append(ifaces, inf.Name)
+				}
+				impl = " implements " + strings.Join(ifaces, "&")
+			}
+			fmt.Fprintf(&b, "\n%s %s%s {", strings.ToLower(t.Kind), t.Name, impl)
 			fields := make([]string, 0, len(t.Fields))
 			for _, f := range t.Fields {
 				sig := f.Name
@@ -129,7 +158,20 @@ func CompactIntrospection(raw []byte) (string, error) {
 				vals = append(vals, ev.Name)
 			}
 			fmt.Fprintf(&b, "\nenum %s { %s }", t.Name, strings.Join(vals, " | "))
+
+		case t.Kind == "UNION" && len(t.PossibleTypes) > 0:
+			members := make([]string, 0, len(t.PossibleTypes))
+			for _, pt := range t.PossibleTypes {
+				members = append(members, pt.Name)
+			}
+			fmt.Fprintf(&b, "\nunion %s = %s", t.Name, strings.Join(members, " | "))
+
+		case t.Kind == "SCALAR" && !builtinScalars[t.Name]:
+			customScalars = append(customScalars, t.Name)
 		}
+	}
+	if len(customScalars) > 0 {
+		fmt.Fprintf(&b, "\nscalars: %s", strings.Join(customScalars, ", "))
 	}
 	return b.String(), nil
 }

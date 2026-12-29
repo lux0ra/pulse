@@ -154,7 +154,7 @@ func SummarizeNDJSON(r io.Reader) string {
 	var (
 		lines     int
 		first     string
-		last      string
+		lastBuf   []byte
 		errMsg    string
 		truncated int
 	)
@@ -181,7 +181,7 @@ func SummarizeNDJSON(r io.Reader) string {
 					if len(hints) > 0 && errMsg == "" {
 						errMsg = strings.Join(hints, "; ")
 					}
-					last = string(line)
+					lastBuf = append(lastBuf[:0], line...)
 				}
 			}
 		}
@@ -200,8 +200,8 @@ func SummarizeNDJSON(r io.Reader) string {
 	if first != "" {
 		out.WriteString("\nfirst: " + first)
 	}
-	if lines > 1 && last != "" {
-		if sum, err := SummarizeJSONStream(strings.NewReader(last)); err == nil && sum.Sample != "" {
+	if lines > 1 && len(lastBuf) > 0 {
+		if sum, err := SummarizeJSONStream(bytes.NewReader(lastBuf)); err == nil && sum.Sample != "" {
 			out.WriteString("\nlast: " + sum.Sample)
 		}
 	}
@@ -220,20 +220,54 @@ func extractStreamDelta(raw string) (delta string, errMsg string) {
 		b, _ := json.Marshal(e)
 		return "", string(b)
 	}
-	// OpenAI style: {"choices":[{"delta":{"content":"..."}}]}
+	// OpenAI Responses API style: {"type":"response.output_text.delta","delta":"..."}
+	if ds, ok := obj["delta"].(string); ok && ds != "" {
+		return ds, ""
+	}
+	// OpenAI Chat Completions style: {"choices":[{"delta":{"content":"..."|"reasoning_content":"..."|"tool_calls":[...]}}]}
 	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
 		if c0, ok := choices[0].(map[string]any); ok {
 			if d, ok := c0["delta"].(map[string]any); ok {
-				if content, ok := d["content"].(string); ok {
+				if content, ok := d["content"].(string); ok && content != "" {
 					return content, ""
+				}
+				if rc, ok := d["reasoning_content"].(string); ok && rc != "" {
+					return rc, ""
+				}
+				if tc, ok := d["tool_calls"].([]any); ok && len(tc) > 0 {
+					if b, err := json.Marshal(tc); err == nil {
+						return string(b), ""
+					}
 				}
 			}
 		}
 	}
-	// Anthropic style: {"delta":{"text":"..."}}
+	// Anthropic style: {"delta":{"text":"..."|"thinking":"..."|"partial_json":"..."}}
 	if d, ok := obj["delta"].(map[string]any); ok {
-		if txt, ok := d["text"].(string); ok {
-			return txt, ""
+		for _, k := range []string{"text", "thinking", "partial_json"} {
+			if txt, ok := d[k].(string); ok && txt != "" {
+				return txt, ""
+			}
+		}
+	}
+	// Gemini style: {"candidates":[{"content":{"parts":[{"text":"..."}]}}]}
+	if cands, ok := obj["candidates"].([]any); ok && len(cands) > 0 {
+		if c0, ok := cands[0].(map[string]any); ok {
+			if content, ok := c0["content"].(map[string]any); ok {
+				if parts, ok := content["parts"].([]any); ok && len(parts) > 0 {
+					var sb strings.Builder
+					for _, p := range parts {
+						if pm, ok := p.(map[string]any); ok {
+							if txt, ok := pm["text"].(string); ok {
+								sb.WriteString(txt)
+							}
+						}
+					}
+					if sb.Len() > 0 {
+						return sb.String(), ""
+					}
+				}
+			}
 		}
 	}
 	// Generic: {"text":"..."} or {"token":"..."}

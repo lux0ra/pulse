@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -22,17 +24,26 @@ import (
 	"github.com/lux0ra/pulse/internal/shrink"
 )
 
-const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const (
+	wsGUID          = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxFragBufBytes = 8 * 1024 * 1024
+)
 
 // Options configures a lightweight, zero-dependency RFC 6455 WebSocket session.
 type Options struct {
 	URL        string
 	Headers    http.Header
-	Send       []string      // messages to send upon connect
+	Send       []string      // messages to send upon connect (prefix "@file" loads from file)
 	MaxReceive int           // stop after receiving N messages (0 = wait until Timeout)
 	Wait       time.Duration // how long to listen for incoming messages (default 3s)
 	Timeout    time.Duration // dial/handshake timeout (default 10s)
 	Insecure   bool
+	ProxyURL   string
+	CertFile   string
+	KeyFile    string
+	CACertFile string
+	IPVersion  int
+	UnixSocket string
 }
 
 // Frame records a single sent or received WebSocket message.
@@ -110,15 +121,67 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 
 	start := time.Now()
 	dialer := &net.Dialer{Timeout: dialTimeout}
-	var conn net.Conn
+	network := "tcp"
+	if opts.IPVersion == 4 {
+		network = "tcp4"
+	} else if opts.IPVersion == 6 {
+		network = "tcp6"
+	}
+
+	var tlsCfg *tls.Config
 	if isTLS {
-		tlsCfg := &tls.Config{
+		tlsCfg = &tls.Config{
 			ServerName:         u.Hostname(),
 			InsecureSkipVerify: opts.Insecure, //nolint:gosec // explicit -k/--insecure flag
 		}
-		conn, err = tls.DialWithDialer(dialer, "tcp", hostPort, tlsCfg)
+		if opts.CertFile != "" {
+			keyFile := opts.KeyFile
+			if keyFile == "" {
+				keyFile = opts.CertFile
+			}
+			cert, cErr := tls.LoadX509KeyPair(opts.CertFile, keyFile)
+			if cErr != nil {
+				return nil, fmt.Errorf("load client cert/key: %w", cErr)
+			}
+			tlsCfg.Certificates = []tls.Certificate{cert}
+		}
+		if opts.CACertFile != "" {
+			pemData, pErr := os.ReadFile(opts.CACertFile)
+			if pErr != nil {
+				return nil, fmt.Errorf("read cacert: %w", pErr)
+			}
+			pool, pErr := x509.SystemCertPool()
+			if pErr != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if !pool.AppendCertsFromPEM(pemData) {
+				return nil, errors.New("no valid PEM certificates in --cacert")
+			}
+			tlsCfg.RootCAs = pool
+		}
+	}
+
+	var conn net.Conn
+	if opts.UnixSocket != "" {
+		conn, err = dialer.DialContext(ctx, "unix", opts.UnixSocket)
 	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", hostPort)
+		proxyURL := resolveWSProxy(u, opts.ProxyURL)
+		if proxyURL != nil {
+			conn, err = dialViaHTTPConnect(ctx, dialer, network, proxyURL, hostPort, dialTimeout)
+			if err == nil && isTLS {
+				tlsConn := tls.Client(conn, tlsCfg)
+				if hsErr := tlsConn.HandshakeContext(ctx); hsErr != nil {
+					_ = conn.Close()
+					return nil, fmt.Errorf("tls handshake %s: %w", redactor.RedactURL(rawURL), hsErr)
+				}
+				conn = tlsConn
+			}
+		} else if isTLS {
+			td := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+			conn, err = td.DialContext(ctx, network, hostPort)
+		} else {
+			conn, err = dialer.DialContext(ctx, network, hostPort)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", redactor.RedactURL(rawURL), err)
@@ -148,7 +211,12 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Key: %s\r\n", wsKey)
 	reqBuf.WriteString("Sec-WebSocket-Version: 13\r\n")
 	if opts.Headers.Get("User-Agent") == "" {
-		reqBuf.WriteString("User-Agent: pulse/1.2\r\n")
+		reqBuf.WriteString("User-Agent: pulse/1.5\r\n")
+	}
+	if u.User != nil && opts.Headers.Get("Authorization") == "" {
+		pass, _ := u.User.Password()
+		enc := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pass))
+		fmt.Fprintf(&reqBuf, "Authorization: Basic %s\r\n", enc)
 	}
 	for k, vals := range opts.Headers {
 		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Upgrade") ||
@@ -177,9 +245,11 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 		return nil, fmt.Errorf("handshake rejected: HTTP %s", security.StripANSI(resp.Status))
 	}
 	wantAccept := computeAccept(wsKey)
-	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")), wantAccept) {
+	if strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != wantAccept {
 		return nil, errors.New("invalid Sec-WebSocket-Accept header")
 	}
+	// Clear handshake deadline so write operations (Pong/Close) don't expire when --wait > --timeout!
+	_ = conn.SetWriteDeadline(time.Time{})
 
 	res := &Result{
 		URL:    redactor.RedactURL(rawURL),
@@ -188,6 +258,13 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 
 	// Send queued messages (masked per RFC 6455 client requirement).
 	for _, msg := range opts.Send {
+		if strings.HasPrefix(msg, "@") && len(msg) > 1 {
+			data, rErr := os.ReadFile(msg[1:])
+			if rErr != nil {
+				return nil, fmt.Errorf("read send file %s: %w", msg[1:], rErr)
+			}
+			msg = string(data)
+		}
 		if err := writeClientFrame(conn, 0x1, []byte(msg)); err != nil {
 			return nil, fmt.Errorf("send frame: %w", err)
 		}
@@ -210,6 +287,7 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 
 	var fragBuf bytes.Buffer
 	var fragOp byte
+	closedByServer := false
 	for {
 		if ctx.Err() != nil {
 			break
@@ -239,6 +317,7 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 				res.CloseCode = int(binary.BigEndian.Uint16(payload[:2]))
 			}
 			_ = writeClientFrame(conn, 0x8, nil)
+			closedByServer = true
 			goto done
 		case 0x9: // Ping -> reply Pong
 			_ = writeClientFrame(conn, 0xA, payload)
@@ -246,6 +325,12 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 		case 0xA: // Pong
 			continue
 		case 0x0: // Continuation
+			if fragOp == 0 {
+				return nil, errors.New("unexpected WebSocket continuation frame without initial frame")
+			}
+			if fragBuf.Len()+len(payload) > maxFragBufBytes {
+				return nil, fmt.Errorf("reassembled WebSocket message exceeds %d byte limit", maxFragBufBytes)
+			}
 			fragBuf.Write(payload)
 			if !fin {
 				continue
@@ -282,9 +367,74 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 	}
 
 done:
-	_ = writeClientFrame(conn, 0x8, []byte{0x03, 0xe8}) // 1000 Normal Closure
+	if !closedByServer {
+		_ = writeClientFrame(conn, 0x8, []byte{0x03, 0xe8}) // 1000 Normal Closure
+	}
 	res.DurationMs = time.Since(start).Milliseconds()
 	return res, nil
+}
+
+func resolveWSProxy(target *url.URL, explicit string) *url.URL {
+	if explicit != "" {
+		ps := strings.TrimSpace(explicit)
+		if !strings.Contains(ps, "://") {
+			ps = "http://" + ps
+		}
+		if pu, err := url.Parse(ps); err == nil && pu.Host != "" {
+			return pu
+		}
+	}
+	httpURL := *target
+	if strings.EqualFold(httpURL.Scheme, "wss") {
+		httpURL.Scheme = "https"
+	} else if strings.EqualFold(httpURL.Scheme, "ws") {
+		httpURL.Scheme = "http"
+	}
+	pu, err := http.ProxyFromEnvironment(&http.Request{URL: &httpURL})
+	if err != nil {
+		return nil
+	}
+	return pu
+}
+
+func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, network string, proxyURL *url.URL, targetHostPort string, timeout time.Duration) (net.Conn, error) {
+	proxyAddr := proxyURL.Host
+	if proxyURL.Port() == "" {
+		if strings.EqualFold(proxyURL.Scheme, "https") {
+			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "443")
+		} else {
+			proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "80")
+		}
+	}
+	conn, err := dialer.DialContext(ctx, network, proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	var req strings.Builder
+	fmt.Fprintf(&req, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetHostPort, targetHostPort)
+	if proxyURL.User != nil {
+		pass, _ := proxyURL.User.Password()
+		enc := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + pass))
+		fmt.Fprintf(&req, "Proxy-Authorization: Basic %s\r\n", enc)
+	}
+	req.WriteString("\r\n")
+	if _, err := io.WriteString(conn, req.String()); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = conn.Close()
+		return nil, fmt.Errorf("proxy CONNECT rejected: %s", resp.Status)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
 }
 
 // FormatCompact renders a token-efficient, prompt-injection-isolated WebSocket summary.
@@ -301,7 +451,10 @@ func FormatCompact(r *Result, maxTokens int) string {
 	}
 
 	var b strings.Builder
-	const maxShown = 12
+	maxShown := 50
+	if len(r.Frames) < maxShown {
+		maxShown = len(r.Frames)
+	}
 	for i, f := range r.Frames {
 		if i >= maxShown {
 			fmt.Fprintf(&b, "\n...(+%d more frames)", len(r.Frames)-maxShown)

@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/lux0ra/pulse/internal/fsutil"
 )
 
 // ClientTarget describes an AI agent MCP config file that Pulse can configure.
@@ -24,16 +26,31 @@ type ClientTarget struct {
 	InstalledCmd string
 }
 
-// PulseBinaryPath resolves the absolute path to the currently running pulse executable.
+// PulseBinaryPath resolves a stable path to the pulse executable.
+// Preserves package-manager symlinks (Homebrew /opt/homebrew/bin/pulse, /usr/local/bin/pulse,
+// Linuxbrew, Scoop shims) so `brew upgrade` never breaks installed MCP configs or hooks!
 func PulseBinaryPath() string {
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
 		return "pulse"
 	}
-	if real, err := filepath.EvalSymlinks(exe); err == nil && real != "" {
+	clean := filepath.Clean(exe)
+	slash := filepath.ToSlash(strings.ToLower(clean))
+	if strings.HasPrefix(slash, "/opt/homebrew/bin/") ||
+		strings.HasPrefix(slash, "/usr/local/bin/") ||
+		strings.Contains(slash, "/.linuxbrew/bin/") ||
+		strings.Contains(slash, "/scoop/shims/") {
+		return clean
+	}
+	if real, err := filepath.EvalSymlinks(clean); err == nil && real != "" {
+		// If the symlink resolves into a versioned Homebrew Cellar, keep the stable bin symlink path.
+		realSlash := filepath.ToSlash(strings.ToLower(real))
+		if strings.Contains(realSlash, "/cellar/pulse/") || strings.Contains(realSlash, "/scoop/apps/pulse/") {
+			return clean
+		}
 		return real
 	}
-	return exe
+	return clean
 }
 
 // DetectClients returns all supported AI agent MCP targets with live installation status.
@@ -332,16 +349,28 @@ func stripTOMLComment(line string) string {
 }
 
 // parseTOMLTableName extracts a normalized dotted table name from `[a.b]` or `[[a.b]]`,
-// handling spaces, quotes (`[mcp_servers."pulse"]`), and trailing comments.
+// handling spaces, quotes (`[mcp_servers."pulse"]`), and trailing comments while rejecting
+// TOML array literals such as `["foo"]` or `["a", "b"]`.
 func parseTOMLTableName(line string) (string, bool) {
 	clean := stripTOMLComment(line)
 	if !strings.HasPrefix(clean, "[") || !strings.HasSuffix(clean, "]") {
 		return "", false
 	}
-	inner := strings.TrimPrefix(clean, "[")
-	inner = strings.TrimSuffix(inner, "]")
+	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(clean, "["), "]"))
+	isArrayTable := false
 	if strings.HasPrefix(inner, "[") && strings.HasSuffix(inner, "]") {
-		inner = inner[1 : len(inner)-1]
+		inner = strings.TrimSpace(inner[1 : len(inner)-1])
+		isArrayTable = true
+	}
+	if inner == "" || strings.Contains(inner, ",") {
+		return "", false
+	}
+	// A single quoted string like `["foo"]` is almost always a TOML array element, not a table header,
+	// unless it is dotted (`["a"."b"]` / `mcp_servers."pulse"`) or `[[table]]`.
+	if !isArrayTable && !strings.Contains(inner, ".") &&
+		((strings.HasPrefix(inner, `"`) && strings.HasSuffix(inner, `"`)) ||
+			(strings.HasPrefix(inner, `'`) && strings.HasSuffix(inner, `'`))) {
+		return "", false
 	}
 	parts := strings.Split(inner, ".")
 	norm := make([]string, 0, len(parts))
@@ -451,39 +480,5 @@ func writeFileAtomic(path string, data []byte) error {
 			target = real
 		}
 	}
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".pulse-mcp-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fsutil.AtomicWriteFile(target, data, mode)
 }

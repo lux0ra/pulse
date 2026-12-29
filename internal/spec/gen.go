@@ -27,11 +27,12 @@ func LoadRaw(ctx context.Context, source string) ([]byte, error) {
 		defer client.CloseIdleConnections()
 		var raw []byte
 		var readErr error
+		red := security.NewRedactor()
 		res, doErr := client.Do(ctx, httpclient.Request{
 			Method:          http.MethodGet,
 			URL:             source,
 			FollowRedirects: true,
-		}, nil, security.NewRedactor(), func(_ store.EntryMeta, body io.Reader) error {
+		}, nil, red, func(_ store.EntryMeta, body io.Reader) error {
 			raw, readErr = io.ReadAll(io.LimitReader(body, 16*1024*1024))
 			return readErr
 		})
@@ -39,7 +40,7 @@ func LoadRaw(ctx context.Context, source string) ([]byte, error) {
 			return nil, doErr
 		}
 		if res.Meta.StatusCode >= 400 {
-			return nil, fmt.Errorf("fetch spec %s: HTTP %s", source, security.StripANSI(res.Meta.Status))
+			return nil, fmt.Errorf("fetch spec %s: HTTP %s", red.RedactURL(source), security.StripANSI(res.Meta.Status))
 		}
 		return raw, nil
 	}
@@ -56,7 +57,7 @@ func GenerateCollection(raw []byte, grep, endpoint string) (*collection.Collecti
 			return nil, fmt.Errorf("parse OpenAPI spec (JSON/YAML): %w", err)
 		}
 	}
-	doc, err := Parse(raw)
+	doc, err := parseRoot(root)
 	if err != nil {
 		return nil, err
 	}

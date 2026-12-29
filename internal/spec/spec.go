@@ -4,19 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/lux0ra/pulse/internal/collection"
-	httpclient "github.com/lux0ra/pulse/internal/http"
 	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/shrink"
-	"github.com/lux0ra/pulse/internal/store"
 )
 
 // Document is a compact parsed representation of an OpenAPI 3.x or Swagger 2.0 specification.
@@ -39,30 +34,9 @@ type Endpoint struct {
 
 // Load reads an OpenAPI/Swagger spec (JSON or YAML) from a local file path or HTTP(S) URL.
 func Load(ctx context.Context, source string) (*Document, error) {
-	var raw []byte
-	var err error
-	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		client := httpclient.NewClient()
-		defer client.CloseIdleConnections()
-		res, doErr := client.Do(ctx, httpclient.Request{
-			Method:          http.MethodGet,
-			URL:             source,
-			FollowRedirects: true,
-		}, nil, security.NewRedactor(), func(_ store.EntryMeta, body io.Reader) error {
-			raw, err = io.ReadAll(io.LimitReader(body, 16*1024*1024))
-			return err
-		})
-		if doErr != nil {
-			return nil, doErr
-		}
-		if res.Meta.StatusCode >= 400 {
-			return nil, fmt.Errorf("fetch spec %s: HTTP %s", source, security.StripANSI(res.Meta.Status))
-		}
-	} else {
-		raw, err = os.ReadFile(source)
-		if err != nil {
-			return nil, err
-		}
+	raw, err := LoadRaw(ctx, source)
+	if err != nil {
+		return nil, err
 	}
 	return Parse(raw)
 }
@@ -75,7 +49,10 @@ func Parse(raw []byte) (*Document, error) {
 			return nil, fmt.Errorf("parse OpenAPI spec (JSON/YAML): %w", err)
 		}
 	}
+	return parseRoot(root)
+}
 
+func parseRoot(root map[string]any) (*Document, error) {
 	doc := &Document{}
 	if info, ok := asMap(root["info"]); ok {
 		doc.Title = security.StripANSI(asStr(info["title"]))

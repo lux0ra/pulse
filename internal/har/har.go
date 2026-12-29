@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -61,8 +62,9 @@ type harNV struct {
 }
 
 type harPostData struct {
-	MimeType string `json:"mimeType"`
-	Text     string `json:"text"`
+	MimeType string  `json:"mimeType"`
+	Text     string  `json:"text"`
+	Params   []harNV `json:"params"`
 }
 
 var staticExtensions = map[string]bool{
@@ -187,13 +189,30 @@ func Convert(raw []byte, opts Options) (*Result, error) {
 		}
 
 		var body any
-		if e.Request.PostData != nil && strings.TrimSpace(e.Request.PostData.Text) != "" {
+		if e.Request.PostData != nil {
 			txt := strings.TrimSpace(e.Request.PostData.Text)
-			var parsed any
-			if json.Unmarshal([]byte(txt), &parsed) == nil {
-				body = redactJSONSecrets(parsed, redactedSet)
-			} else {
-				body = txt
+			if txt == "" && len(e.Request.PostData.Params) > 0 {
+				var parts []string
+				for _, p := range e.Request.PostData.Params {
+					v := p.Value
+					if security.IsSensitiveKey(p.Name) || security.IsSensitiveQueryParam(p.Name) {
+						vn := toEnvVar(p.Name)
+						redactedSet[vn] = true
+						v = "{{" + vn + "}}"
+					}
+					parts = append(parts, url.QueryEscape(p.Name)+"="+v)
+				}
+				txt = strings.Join(parts, "&")
+			}
+			if txt != "" {
+				var parsed any
+				if json.Unmarshal([]byte(txt), &parsed) == nil {
+					body = redactJSONSecrets(parsed, redactedSet)
+				} else if strings.Contains(strings.ToLower(e.Request.PostData.MimeType), "x-www-form-urlencoded") {
+					body = redactFormEncoded(txt, redactedSet)
+				} else {
+					body = txt
+				}
 			}
 		}
 
@@ -231,11 +250,14 @@ func Convert(raw []byte, opts Options) (*Result, error) {
 				}
 			}
 		}
+	} else {
+		col.Env = ""
 	}
 
 	for k := range redactedSet {
 		res.RedactedVars = append(res.RedactedVars, k)
 	}
+	sort.Strings(res.RedactedVars)
 	return res, nil
 }
 
@@ -276,7 +298,7 @@ func sanitizeURL(u *url.URL, redacted map[string]bool) string {
 	q := cp.Query()
 	changed := false
 	for k, vals := range q {
-		if security.IsSensitiveKey(k) {
+		if security.IsSensitiveKey(k) || security.IsSensitiveQueryParam(k) {
 			varName := toEnvVar(k)
 			redacted[varName] = true
 			for i := range vals {
@@ -287,10 +309,15 @@ func sanitizeURL(u *url.URL, redacted map[string]bool) string {
 		}
 	}
 	if changed {
-		// Encode without escaping {{VAR}} placeholders.
+		// Deterministic sorted query encoding without escaping {{VAR}} placeholders.
+		keys := make([]string, 0, len(q))
+		for k := range q {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		var parts []string
-		for k, vals := range q {
-			for _, v := range vals {
+		for _, k := range keys {
+			for _, v := range q[k] {
 				if strings.HasPrefix(v, "{{") && strings.HasSuffix(v, "}}") {
 					parts = append(parts, url.QueryEscape(k)+"="+v)
 				} else {
@@ -301,6 +328,32 @@ func sanitizeURL(u *url.URL, redacted map[string]bool) string {
 		cp.RawQuery = strings.Join(parts, "&")
 	}
 	return cp.String()
+}
+
+func redactFormEncoded(raw string, redacted map[string]bool) string {
+	vals, err := url.ParseQuery(raw)
+	if err != nil || len(vals) == 0 {
+		return raw
+	}
+	keys := make([]string, 0, len(vals))
+	for k := range vals {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		sens := security.IsSensitiveKey(k) || security.IsSensitiveQueryParam(k)
+		for _, v := range vals[k] {
+			if sens && v != "" {
+				vn := toEnvVar(k)
+				redacted[vn] = true
+				parts = append(parts, url.QueryEscape(k)+"={{"+vn+"}}")
+			} else {
+				parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
+			}
+		}
+	}
+	return strings.Join(parts, "&")
 }
 
 func maskHeaderValue(k, v string, redacted map[string]bool) string {

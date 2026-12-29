@@ -3,14 +3,19 @@ package collection
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +34,7 @@ type Collection struct {
 	Name         string                       `yaml:"name" json:"name"`
 	BaseURL      string                       `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	Env          string                       `yaml:"env,omitempty" json:"env,omitempty"`
+	Cookies      bool                         `yaml:"cookies,omitempty" json:"cookies,omitempty"`
 	Vars         map[string]string            `yaml:"vars,omitempty" json:"vars,omitempty"`
 	Environments map[string]map[string]string `yaml:"environments,omitempty" json:"environments,omitempty"`
 	Headers      map[string]string            `yaml:"headers,omitempty" json:"headers,omitempty"`
@@ -41,10 +47,15 @@ type RequestSpec struct {
 	Name            string                 `yaml:"name" json:"name"`
 	Method          string                 `yaml:"method" json:"method"`
 	URL             string                 `yaml:"url" json:"url"`
+	Query           map[string]string      `yaml:"query,omitempty" json:"query,omitempty"`
 	Headers         map[string]string      `yaml:"headers,omitempty" json:"headers,omitempty"`
+	BasicAuth       string                 `yaml:"basic_auth,omitempty" json:"basic_auth,omitempty"`
 	Body            any                    `yaml:"body,omitempty" json:"body,omitempty"`
+	Form            map[string]string      `yaml:"form,omitempty" json:"form,omitempty"`
+	URLEncoded      map[string]string      `yaml:"urlencoded,omitempty" json:"urlencoded,omitempty"`
 	Timeout         string                 `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	FollowRedirects *bool                  `yaml:"follow_redirects,omitempty" json:"follow_redirects,omitempty"`
+	DependsOn       []string               `yaml:"depends_on,omitempty" json:"depends_on,omitempty"`
 	Extract         map[string]ExtractSpec `yaml:"extract,omitempty" json:"extract,omitempty"`
 	Assert          *assert.Spec           `yaml:"assert,omitempty" json:"assert,omitempty"`
 }
@@ -53,7 +64,9 @@ type RequestSpec struct {
 type ExtractSpec struct {
 	Path   string `yaml:"path,omitempty" json:"path,omitempty"`     // JSON path (e.g. $.token)
 	Header string `yaml:"header,omitempty" json:"header,omitempty"` // Response header name
+	Regex  string `yaml:"regex,omitempty" json:"regex,omitempty"`   // Optional regex extraction (group 1 or full match)
 	Secret bool   `yaml:"secret,omitempty" json:"secret,omitempty"` // Mask in all subsequent output & cache
+	Strict bool   `yaml:"strict,omitempty" json:"strict,omitempty"` // Fail step if extraction yields empty/not found
 }
 
 // StepResult is the outcome of a single step execution.
@@ -85,11 +98,12 @@ type RunReport struct {
 
 // RunOptions configures collection execution.
 type RunOptions struct {
-	Env      string
-	Only     string
-	FailFast bool
-	Vars     map[string]string
-	Insecure bool
+	Env            string
+	Only           string
+	FailFast       bool
+	Vars           map[string]string
+	Insecure       bool
+	ProjectEnvOnly bool // When true (MCP default), never interpolate host os.Environ() into requests
 }
 
 // Load reads and parses a YAML collection file.
@@ -161,10 +175,19 @@ func Discover(dir string) []string {
 // BuildVars resolves variables deterministically in priority order:
 // .env < os.Environ < collection.Vars < environment < CLI overrides.
 func (c *Collection) BuildVars(baseDir, envName string, overrides map[string]string, redactor *security.Redactor) (map[string]string, string) {
+	return c.buildVarsMode(baseDir, envName, overrides, redactor, false)
+}
+
+func (c *Collection) buildVarsMode(baseDir, envName string, overrides map[string]string, redactor *security.Redactor, projectEnvOnly bool) (map[string]string, string) {
 	if envName == "" {
 		envName = c.Env
 	}
-	vars := security.LoadEnv(baseDir, envName, redactor)
+	var vars map[string]string
+	if projectEnvOnly {
+		vars = security.LoadProjectEnv(baseDir, envName, redactor)
+	} else {
+		vars = security.LoadEnv(baseDir, envName, redactor)
+	}
 	if c.BaseURL != "" {
 		vars["base_url"] = c.BaseURL
 	}
@@ -212,12 +235,32 @@ var (
 
 func getVarRe() *regexp.Regexp {
 	varReOnce.Do(func() {
-		varRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}|\$\{([A-Za-z0-9_.-]+)\}`)
+		varRe = regexp.MustCompile(`\{\{\s*(\$?[A-Za-z0-9_.-]+)\s*\}\}|\$\{([A-Za-z0-9_.-]+)\}`)
 	})
 	return varRe
 }
 
-// Interpolate expands {{var}} and ${var} placeholders using vars.
+func evalDynamicVar(key string) (string, bool) {
+	switch key {
+	case "$uuid":
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), true
+	case "$timestamp":
+		return strconv.FormatInt(time.Now().Unix(), 10), true
+	case "$isoTimestamp":
+		return time.Now().UTC().Format(time.RFC3339), true
+	case "$randomInt":
+		var b [4]byte
+		_, _ = rand.Read(b[:])
+		return strconv.FormatUint(uint64(binary.BigEndian.Uint32(b[:])%1000000), 10), true
+	}
+	return "", false
+}
+
+// Interpolate expands {{var}}, ${var}, and built-in dynamic generators ({{$uuid}}, {{$timestamp}}, {{$isoTimestamp}}, {{$randomInt}}).
 func Interpolate(s string, vars map[string]string) string {
 	if s == "" || (!strings.Contains(s, "{{") && !strings.Contains(s, "${")) {
 		return s
@@ -229,6 +272,11 @@ func Interpolate(s string, vars map[string]string) string {
 		if key == "" {
 			key = sub[2]
 		}
+		if strings.HasPrefix(key, "$") {
+			if dv, ok := evalDynamicVar(key); ok {
+				return dv
+			}
+		}
 		if val, ok := vars[key]; ok {
 			return val
 		}
@@ -236,14 +284,25 @@ func Interpolate(s string, vars map[string]string) string {
 	})
 }
 
-// Run executes the collection sequentially with variable chaining and assertions.
+// Run executes the collection sequentially with variable chaining, optional shared cookies, depends_on, and assertions.
 func Run(ctx context.Context, col *Collection, client *httpclient.Client, st *store.Store, opts RunOptions) (*RunReport, error) {
 	baseDir := "."
 	if col.FilePath != "" {
 		baseDir = filepath.Dir(col.FilePath)
 	}
 	redactor := security.NewRedactor()
-	vars, resolvedEnv := col.BuildVars(baseDir, opts.Env, opts.Vars, redactor)
+	vars, resolvedEnv := col.buildVarsMode(baseDir, opts.Env, opts.Vars, redactor, opts.ProjectEnvOnly)
+	typedVars := make(map[string]any)
+
+	var sharedJar *cookiejar.Jar
+	if col.Cookies {
+		sharedJar, _ = httpclient.NewCookieJar()
+	}
+
+	stepsToRun, err := selectStepsWithDeps(col.Requests, opts.Only)
+	if err != nil {
+		return nil, err
+	}
 
 	startAll := time.Now()
 	report := &RunReport{
@@ -252,11 +311,8 @@ func Run(ctx context.Context, col *Collection, client *httpclient.Client, st *st
 		Env:        resolvedEnv,
 	}
 
-	for _, step := range col.Requests {
-		if opts.Only != "" && !strings.EqualFold(step.Name, opts.Only) {
-			continue
-		}
-		res := ExecuteStep(ctx, col, step, vars, client, st, redactor, opts.Insecure)
+	for _, step := range stepsToRun {
+		res := executeStepInternal(ctx, col, step, vars, typedVars, sharedJar, client, st, redactor, opts.Insecure)
 		report.Steps = append(report.Steps, res)
 		report.Total++
 		if res.Passed {
@@ -272,12 +328,70 @@ func Run(ctx context.Context, col *Collection, client *httpclient.Client, st *st
 	return report, nil
 }
 
+func selectStepsWithDeps(all []RequestSpec, only string) ([]RequestSpec, error) {
+	if only == "" {
+		return all, nil
+	}
+	byName := make(map[string]RequestSpec, len(all))
+	for _, s := range all {
+		byName[strings.ToLower(s.Name)] = s
+	}
+	target, ok := byName[strings.ToLower(only)]
+	if !ok {
+		return nil, nil
+	}
+	var ordered []RequestSpec
+	visited := make(map[string]int) // 1=visiting, 2=done
+	var dfs func(step RequestSpec) error
+	dfs = func(step RequestSpec) error {
+		key := strings.ToLower(step.Name)
+		if visited[key] == 2 {
+			return nil
+		}
+		if visited[key] == 1 {
+			return fmt.Errorf("cyclic depends_on detected involving step %q", step.Name)
+		}
+		visited[key] = 1
+		for _, dep := range step.DependsOn {
+			depSpec, exists := byName[strings.ToLower(dep)]
+			if !exists {
+				return fmt.Errorf("step %q depends_on unknown step %q", step.Name, dep)
+			}
+			if err := dfs(depSpec); err != nil {
+				return err
+			}
+		}
+		visited[key] = 2
+		ordered = append(ordered, step)
+		return nil
+	}
+	if err := dfs(target); err != nil {
+		return nil, err
+	}
+	return ordered, nil
+}
+
 // ExecuteStep runs a single RequestSpec, applies extractions into vars, and evaluates assertions.
 func ExecuteStep(
 	ctx context.Context,
 	col *Collection,
 	step RequestSpec,
 	vars map[string]string,
+	client *httpclient.Client,
+	st *store.Store,
+	redactor *security.Redactor,
+	insecure bool,
+) StepResult {
+	return executeStepInternal(ctx, col, step, vars, nil, nil, client, st, redactor, insecure)
+}
+
+func executeStepInternal(
+	ctx context.Context,
+	col *Collection,
+	step RequestSpec,
+	vars map[string]string,
+	typedVars map[string]any,
+	sharedJar *cookiejar.Jar,
 	client *httpclient.Client,
 	st *store.Store,
 	redactor *security.Redactor,
@@ -292,6 +406,19 @@ func ExecuteStep(
 		rawURL = strings.TrimRight(vars["base_url"], "/") + "/" + strings.TrimLeft(rawURL, "/")
 	}
 
+	var qVals url.Values
+	if len(step.Query) > 0 {
+		qVals = make(url.Values, len(step.Query))
+		qKeys := make([]string, 0, len(step.Query))
+		for k := range step.Query {
+			qKeys = append(qKeys, k)
+		}
+		sort.Strings(qKeys)
+		for _, k := range qKeys {
+			qVals.Add(k, Interpolate(step.Query[k], vars))
+		}
+	}
+
 	headers := make(http.Header)
 	for k, v := range col.Headers {
 		val := Interpolate(v, vars)
@@ -301,6 +428,10 @@ func ExecuteStep(
 		}
 	}
 	for k, v := range step.Headers {
+		if v == "" {
+			headers.Del(k)
+			continue
+		}
 		val := Interpolate(v, vars)
 		headers.Set(k, val)
 		if redactor != nil && security.IsSensitiveHeader(k) {
@@ -309,7 +440,32 @@ func ExecuteStep(
 	}
 
 	var bodyReader io.Reader
-	if step.Body != nil {
+	var formFields []httpclient.FormField
+	switch {
+	case len(step.Form) > 0:
+		fKeys := make([]string, 0, len(step.Form))
+		for k := range step.Form {
+			fKeys = append(fKeys, k)
+		}
+		sort.Strings(fKeys)
+		for _, k := range fKeys {
+			formFields = append(formFields, httpclient.FormField{Key: k, Value: Interpolate(step.Form[k], vars)})
+		}
+	case len(step.URLEncoded) > 0:
+		uv := url.Values{}
+		uKeys := make([]string, 0, len(step.URLEncoded))
+		for k := range step.URLEncoded {
+			uKeys = append(uKeys, k)
+		}
+		sort.Strings(uKeys)
+		for _, k := range uKeys {
+			uv.Add(k, Interpolate(step.URLEncoded[k], vars))
+		}
+		bodyReader = strings.NewReader(uv.Encode())
+		if headers.Get("Content-Type") == "" {
+			headers.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+	case step.Body != nil:
 		bodyBytes, isJSON := encodeBody(step.Body, vars)
 		bodyReader = bytes.NewReader(bodyBytes)
 		if isJSON && headers.Get("Content-Type") == "" {
@@ -341,8 +497,12 @@ func ExecuteStep(
 	req := httpclient.Request{
 		Method:          method,
 		URL:             rawURL,
+		Query:           qVals,
 		Headers:         headers,
 		Body:            bodyReader,
+		FormFields:      formFields,
+		BasicAuth:       Interpolate(step.BasicAuth, vars),
+		Jar:             sharedJar,
 		Timeout:         timeout,
 		FollowRedirects: follow,
 		Insecure:        insecure,
@@ -353,11 +513,11 @@ func ExecuteStep(
 		}
 	}
 
-	// Capture bounded body bytes only when assertions or JSON extractions require them;
+	// Capture bounded body bytes only when assertions or body extractions require them;
 	// otherwise stream directly through shrink.Analyze.
 	needBodyBuf := (step.Assert != nil && (len(step.Assert.JSON) > 0 || len(step.Assert.Contains) > 0 || len(step.Assert.NotContains) > 0))
 	for _, ex := range step.Extract {
-		if ex.Path != "" {
+		if ex.Path != "" || (ex.Regex != "" && ex.Header == "") {
 			needBodyBuf = true
 			break
 		}
@@ -403,22 +563,69 @@ func ExecuteStep(
 
 	// Extract values for downstream chaining (never printed!).
 	registeredNewSecret := false
-	for varName, ex := range step.Extract {
-		var extracted string
+	var extractFailures []assert.Failure
+	exKeys := make([]string, 0, len(step.Extract))
+	for k := range step.Extract {
+		exKeys = append(exKeys, k)
+	}
+	sort.Strings(exKeys)
+	for _, varName := range exKeys {
+		ex := step.Extract[varName]
+		var (
+			extracted string
+			rawVal    any
+			extractOK bool
+		)
 		if ex.Header != "" {
+			var vals []string
 			if rawRespHeaders != nil {
-				extracted = rawRespHeaders.Get(ex.Header)
+				vals = rawRespHeaders.Values(ex.Header)
 			} else {
-				extracted = res.Meta.Headers.Get(ex.Header)
+				vals = res.Meta.Headers.Values(ex.Header)
+			}
+			if len(vals) > 0 {
+				if strings.EqualFold(ex.Header, "set-cookie") {
+					extracted = strings.Join(vals, "; ")
+				} else {
+					extracted = vals[0]
+				}
+				extractOK = true
+			}
+			if extractOK && ex.Regex != "" {
+				if re, rErr := regexp.Compile(ex.Regex); rErr == nil {
+					if m := re.FindStringSubmatch(extracted); len(m) >= 2 {
+						extracted = m[1]
+					} else if len(m) == 1 {
+						extracted = m[0]
+					} else {
+						extracted = ""
+						extractOK = false
+					}
+				}
 			}
 		} else if ex.Path != "" && len(captured) > 0 {
 			val, pErr := shrink.Pick(bytes.NewReader(captured), ex.Path)
 			if pErr == nil && val != nil {
+				rawVal = val
 				extracted = fmt.Sprint(val)
+				extractOK = true
+			}
+		} else if ex.Regex != "" && len(captured) > 0 {
+			if re, rErr := regexp.Compile(ex.Regex); rErr == nil {
+				if m := re.FindStringSubmatch(string(captured)); len(m) >= 2 {
+					extracted = m[1]
+					extractOK = true
+				} else if len(m) == 1 {
+					extracted = m[0]
+					extractOK = true
+				}
 			}
 		}
-		if extracted != "" {
+		if extractOK && extracted != "" {
 			vars[varName] = extracted
+			if typedVars != nil && rawVal != nil {
+				typedVars[varName] = rawVal
+			}
 			if ex.Secret || security.IsSensitiveKey(varName) || (ex.Header != "" && security.IsSensitiveHeader(ex.Header)) {
 				if redactor != nil {
 					if ex.Header != "" {
@@ -428,6 +635,19 @@ func ExecuteStep(
 				}
 				registeredNewSecret = true
 			}
+		} else if ex.Strict {
+			src := ex.Path
+			if src == "" {
+				src = ex.Header
+			}
+			if src == "" {
+				src = ex.Regex
+			}
+			extractFailures = append(extractFailures, assert.Failure{
+				Check:    "extract." + varName,
+				Expected: "match " + src,
+				Actual:   "not found",
+			})
 		}
 	}
 
@@ -446,9 +666,9 @@ func ExecuteStep(
 
 	// Evaluate assertions.
 	if step.Assert != nil {
-		spec := interpolateAssert(*step.Assert, vars)
-		stepRes.Failures = assert.Evaluate(spec, res.Meta, captured)
-		if capturedTruncated && len(stepRes.Failures) > 0 {
+		spec := interpolateAssert(*step.Assert, vars, typedVars)
+		stepRes.Failures = append(extractFailures, assert.Evaluate(spec, res.Meta, captured)...)
+		if capturedTruncated && (len(stepRes.Failures) > 0 || len(spec.NotContains) > 0) {
 			stepRes.Failures = append(stepRes.Failures, assert.Failure{
 				Check:    "body_capture",
 				Expected: "<=4MB",
@@ -463,16 +683,15 @@ func ExecuteStep(
 		}
 		stepRes.Passed = len(stepRes.Failures) == 0
 	} else {
+		stepRes.Failures = extractFailures
 		if res.Meta.StatusCode >= 400 {
-			stepRes.Failures = []assert.Failure{{
+			stepRes.Failures = append(stepRes.Failures, assert.Failure{
 				Check:    "status",
 				Expected: "<400",
 				Actual:   fmt.Sprintf("%d", res.Meta.StatusCode),
-			}}
-			stepRes.Passed = false
-		} else {
-			stepRes.Passed = true
+			})
 		}
+		stepRes.Passed = len(stepRes.Failures) == 0
 	}
 	return stepRes
 }
@@ -520,7 +739,7 @@ func interpolateAny(v any, vars map[string]string) any {
 	}
 }
 
-func interpolateAssert(spec assert.Spec, vars map[string]string) assert.Spec {
+func interpolateAssert(spec assert.Spec, vars map[string]string, typedVars map[string]any) assert.Spec {
 	if len(spec.Headers) > 0 {
 		h := make(map[string]string, len(spec.Headers))
 		for k, v := range spec.Headers {
@@ -542,15 +761,33 @@ func interpolateAssert(spec assert.Spec, vars map[string]string) assert.Spec {
 		}
 		spec.NotContains = nc
 	}
+	resolveTypedVal := func(v any) any {
+		s, ok := v.(string)
+		if !ok {
+			return v
+		}
+		trim := strings.TrimSpace(s)
+		if typedVars != nil && strings.HasPrefix(trim, "{{") && strings.HasSuffix(trim, "}}") && strings.Count(trim, "{{") == 1 {
+			key := strings.TrimSpace(trim[2 : len(trim)-2])
+			if tv, exists := typedVars[key]; exists {
+				return tv
+			}
+		}
+		return Interpolate(s, vars)
+	}
 	if len(spec.JSON) > 0 {
 		jc := make([]assert.JSONCheck, len(spec.JSON))
 		copy(jc, spec.JSON)
 		for i := range jc {
 			jc[i].Path = Interpolate(jc[i].Path, vars)
-			if s, ok := jc[i].Equals.(string); ok {
-				jc[i].Equals = Interpolate(s, vars)
+			if jc[i].Equals != nil {
+				jc[i].Equals = resolveTypedVal(jc[i].Equals)
+			}
+			if jc[i].NotEquals != nil {
+				jc[i].NotEquals = resolveTypedVal(jc[i].NotEquals)
 			}
 			jc[i].Contains = Interpolate(jc[i].Contains, vars)
+			jc[i].NotContains = Interpolate(jc[i].NotContains, vars)
 		}
 		spec.JSON = jc
 	}

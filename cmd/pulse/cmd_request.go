@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,57 +29,95 @@ import (
 )
 
 func cmdRequest(defaultMethod string, args []string) int {
-	args = expandEqFlags(args)
+	// Value-taking short flags in cmdRequest (for combined short flag expansion like `-sSLf`, `-XPOST`).
+	args = expandShortFlags(expandEqFlags(args), "XHqdjuobcFmAwDeTxUrC")
 	var (
-		method         = defaultMethod
-		rawURL         string
-		headers        = make(http.Header)
-		query          = make(url.Values)
-		formFields     []httpclient.FormField
-		urlEncoded     = make(url.Values)
-		dataStr        string
-		hasData        bool
-		basicAuth      string
-		outputFile     string
-		cookieFile     string
-		certFile       string
-		keyFile        string
-		caCertFile     string
-		proxyURL       string
-		unixSocket     string
-		retries        int
-		paginate       bool
-		maxPages       = 5
-		useSnapshot    bool
-		snapshotKey    string
-		updateSnapshot bool
-		timeout        = httpclient.DefaultTimeout
-		follow         = true
-		maxRedirs      = 0
-		insecure       = false
-		forceHTTP1     = false
-		ipVersion      = 0
-		dnsServer      = ""
-		resolveMap     = make(map[string]string)
-		maxTokens      = 400
-		headerMode     = shrink.HeadersSignal
-		schemaOnly     = false
-		domMode        = false
-		pickExpr       = ""
-		diffRef        = ""
-		rawOut         = false
-		rawBodyOnly    = false
-		statusOnly     = false
-		traceOut       = false
-		jsonOut        = false
-		failHTTP       = false
-		noCache        = false
-		envName        = ""
-		cliVars        = make(map[string]string)
+		method          = defaultMethod
+		rawURL          string
+		headers         = make(http.Header)
+		removeHeaders   []string
+		query           = make(url.Values)
+		formFields      []httpclient.FormField
+		dataParts       []string
+		dataRawMode     bool
+		dataBinaryMode  bool
+		urlEncodedParts []string
+		forceGet        bool
+		uploadFile      string
+		basicAuth       string
+		useNetrc        bool
+		netrcFile       string
+		outputFile      string
+		remoteName      bool
+		dumpHeaderFile  string
+		writeOutFmt     string
+		includeHeaders  bool
+		silentMode      bool
+		noRedact        bool
+		cookieIn        string
+		cookieOut       string
+		certFile        string
+		keyFile         string
+		caCertFile      string
+		proxyURL        string
+		proxyUser       string
+		noProxy         string
+		unixSocket      string
+		retries         int
+		retryDelay      time.Duration
+		paginate        bool
+		maxPages        = 5
+		cursorParam     = ""
+		useSnapshot     bool
+		snapshotKey     string
+		updateSnapshot  bool
+		timeout         = httpclient.DefaultTimeout
+		connectTimeout  time.Duration
+		follow          = true
+		maxRedirs       = 0
+		insecure        = false
+		minTLS          uint16
+		maxTLS          uint16
+		forceHTTP1      = false
+		ipVersion       = 0
+		dnsServer       = ""
+		resolveMap      = make(map[string]string)
+		connectToMap    = make(map[string]string)
+		rangeSpec       = ""
+		resumeAt        int64
+		resumeAuto      bool
+		maxTokens       = 400
+		headerMode      = shrink.HeadersSignal
+		schemaOnly      = false
+		domMode         = false
+		pickExpr        = ""
+		diffRef         = ""
+		rawOut          = false
+		rawBodyOnly     = false
+		statusOnly      = false
+		traceOut        = false
+		jsonOut         = false
+		failHTTP        = false
+		noCache         = false
+		envName         = ""
+		cliVars         = make(map[string]string)
+		afterDashDash   = false
 	)
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if afterDashDash {
+			if rawURL == "" {
+				rawURL = a
+			} else {
+				return usageErr("unexpected extra argument: " + a)
+			}
+			continue
+		}
+		if a == "--" {
+			afterDashDash = true
+			continue
+		}
 		nextVal := func() (string, bool) {
 			if i+1 < len(args) {
 				i++
@@ -84,7 +126,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			return "", false
 		}
 		switch {
-		case a == "-X" || a == "--method":
+		case a == "-X" || a == "--method" || a == "--request":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for " + a)
@@ -95,11 +137,34 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			k, val, ok := strings.Cut(v, ":")
-			if !ok {
+			if k, val, ok := strings.Cut(v, ":"); ok {
+				ck := strings.TrimSpace(k)
+				cv := strings.TrimSpace(val)
+				if cv == "" {
+					headers.Del(ck)
+					removeHeaders = append(removeHeaders, ck)
+				} else {
+					headers.Add(ck, cv)
+				}
+			} else if strings.HasSuffix(strings.TrimSpace(v), ";") {
+				// curl syntax `-H "X-Empty;"` sends an empty header
+				ck := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), ";"))
+				headers.Add(ck, "")
+			} else {
 				return usageErr("invalid header (want 'Key: Value'): " + v)
 			}
-			headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
+		case a == "-A" || a == "--user-agent":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			headers.Set("User-Agent", v)
+		case a == "-e" || a == "--referer":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			headers.Set("Referer", v)
 		case a == "-q" || a == "--query":
 			v, ok := nextVal()
 			if !ok {
@@ -111,13 +176,32 @@ func cmdRequest(defaultMethod string, args []string) int {
 			} else {
 				query.Add(k, val)
 			}
-		case a == "-d" || a == "--data" || a == "--body":
+		case a == "-d" || a == "--data" || a == "--body" || a == "--data-ascii":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			dataStr = v
-			hasData = true
+			dataParts = append(dataParts, v)
+			if method == "" {
+				method = http.MethodPost
+			}
+		case a == "--data-raw":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --data-raw")
+			}
+			dataRawMode = true
+			dataParts = append(dataParts, v)
+			if method == "" {
+				method = http.MethodPost
+			}
+		case a == "--data-binary":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --data-binary")
+			}
+			dataBinaryMode = true
+			dataParts = append(dataParts, v)
 			if method == "" {
 				method = http.MethodPost
 			}
@@ -126,22 +210,18 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for --data-urlencode")
 			}
-			k, val, ok := strings.Cut(v, "=")
-			if !ok {
-				urlEncoded.Add(v, "")
-			} else {
-				urlEncoded.Add(k, val)
-			}
+			urlEncodedParts = append(urlEncodedParts, v)
 			if method == "" {
 				method = http.MethodPost
 			}
+		case a == "-G" || a == "--get":
+			forceGet = true
 		case a == "-j" || a == "--json-body":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			dataStr = v
-			hasData = true
+			dataParts = append(dataParts, v)
 			if headers.Get("Content-Type") == "" {
 				headers.Set("Content-Type", "application/json")
 			}
@@ -161,24 +241,78 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if method == "" {
 				method = http.MethodPost
 			}
+		case a == "-T" || a == "--upload-file":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			uploadFile = v
+			if method == "" {
+				method = http.MethodPut
+			}
 		case a == "-u" || a == "--user":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
 			basicAuth = v
+		case a == "-n" || a == "--netrc" || a == "--netrc-optional":
+			useNetrc = true
+		case a == "--netrc-file":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --netrc-file")
+			}
+			useNetrc = true
+			netrcFile = v
 		case a == "-o" || a == "--output":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
 			outputFile = v
-		case a == "-b" || a == "-c" || a == "--cookies":
+		case a == "-O" || a == "--remote-name":
+			remoteName = true
+		case a == "-D" || a == "--dump-header":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			cookieFile = v
+			dumpHeaderFile = v
+		case a == "-w" || a == "--write-out":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			writeOutFmt = v
+		case a == "-i" || a == "--include":
+			includeHeaders = true
+			headerMode = shrink.HeadersAll
+		case a == "-s" || a == "--silent":
+			silentMode = true
+		case a == "-S" || a == "--show-error" || a == "--compressed":
+			// curl compatibility no-ops (Pulse already shows errors & auto-decompresses gzip/deflate)
+		case a == "--no-redact":
+			noRedact = true
+		case a == "-b" || a == "--cookie":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			cookieIn = v
+		case a == "-c" || a == "--cookie-jar":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			cookieOut = v
+		case a == "--cookies":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --cookies")
+			}
+			cookieIn = v
+			cookieOut = v
 		case a == "--cert":
 			v, ok := nextVal()
 			if !ok {
@@ -197,18 +331,62 @@ func cmdRequest(defaultMethod string, args []string) int {
 				return usageErr("missing value for --cacert")
 			}
 			caCertFile = v
-		case a == "--proxy":
+		case a == "-x" || a == "--proxy":
 			v, ok := nextVal()
 			if !ok {
-				return usageErr("missing value for --proxy")
+				return usageErr("missing value for " + a)
 			}
 			proxyURL = v
+		case a == "--socks5":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --socks5")
+			}
+			proxyURL = "socks5://" + strings.TrimPrefix(v, "socks5://")
+		case a == "--socks5-hostname":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --socks5-hostname")
+			}
+			proxyURL = "socks5h://" + strings.TrimPrefix(v, "socks5h://")
+		case a == "-U" || a == "--proxy-user":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			proxyUser = v
+		case a == "--noproxy":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --noproxy")
+			}
+			noProxy = v
 		case a == "--unix-socket":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for --unix-socket")
 			}
 			unixSocket = v
+		case a == "-r" || a == "--range":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			rangeSpec = v
+		case a == "-C" || a == "--continue-at":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			if v == "-" {
+				resumeAuto = true
+			} else {
+				off, err := strconv.ParseInt(v, 10, 64)
+				if err != nil || off < 0 {
+					return usageErr("invalid --continue-at: " + v)
+				}
+				resumeAt = off
+			}
 		case a == "--retry":
 			v, ok := nextVal()
 			if !ok {
@@ -219,6 +397,16 @@ func cmdRequest(defaultMethod string, args []string) int {
 				return usageErr("invalid --retry: " + v)
 			}
 			retries = n
+		case a == "--retry-delay":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --retry-delay")
+			}
+			d, err := parseDurationFlex(v)
+			if err != nil {
+				return usageErr("invalid --retry-delay: " + err.Error())
+			}
+			retryDelay = d
 		case a == "--paginate":
 			paginate = true
 		case a == "--max-pages":
@@ -231,10 +419,15 @@ func cmdRequest(defaultMethod string, args []string) int {
 				return usageErr("invalid --max-pages: " + v)
 			}
 			maxPages = n
+		case a == "--cursor-param":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --cursor-param")
+			}
+			cursorParam = v
 		case a == "--snapshot":
 			useSnapshot = true
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.Contains(args[i+1], "://") {
-				// Optional explicit key only if URL already seen.
 				if rawURL != "" {
 					i++
 					snapshotKey = args[i]
@@ -243,22 +436,49 @@ func cmdRequest(defaultMethod string, args []string) int {
 		case a == "--update-snapshot":
 			useSnapshot = true
 			updateSnapshot = true
-		case a == "-L" || a == "--follow":
+		case a == "-L" || a == "--follow" || a == "--location":
 			follow = true
 		case a == "--no-follow":
 			follow = false
 		case a == "-k" || a == "--insecure":
 			insecure = true
-		case a == "--timeout":
+		case a == "--tlsv1.2":
+			minTLS = tls.VersionTLS12
+		case a == "--tlsv1.3":
+			minTLS = tls.VersionTLS13
+		case a == "--tls-max":
 			v, ok := nextVal()
 			if !ok {
-				return usageErr("missing value for --timeout")
+				return usageErr("missing value for --tls-max")
 			}
-			d, err := time.ParseDuration(v)
+			switch v {
+			case "1.2":
+				maxTLS = tls.VersionTLS12
+			case "1.3":
+				maxTLS = tls.VersionTLS13
+			default:
+				return usageErr("invalid --tls-max (want 1.2 or 1.3): " + v)
+			}
+		case a == "--timeout" || a == "-m" || a == "--max-time":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			d, err := parseDurationFlex(v)
 			if err != nil {
-				return usageErr("invalid --timeout: " + err.Error())
+				return usageErr("invalid " + a + ": " + err.Error())
 			}
 			timeout = d
+		case a == "--connect-timeout":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --connect-timeout")
+			}
+			d, err := parseDurationFlex(v)
+			if err != nil {
+				return usageErr("invalid --connect-timeout: " + err.Error())
+			}
+			connectTimeout = d
 		case a == "--max-tokens":
 			v, ok := nextVal()
 			if !ok {
@@ -290,7 +510,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			}
 			pickExpr = v
 		case a == "--diff":
-			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && !strings.Contains(args[i+1], "://") {
+			if i+1 < len(args) && isCacheRefToken(args[i+1]) {
 				i++
 				diffRef = args[i]
 			} else {
@@ -341,6 +561,16 @@ func cmdRequest(defaultMethod string, args []string) int {
 				return usageErr(err.Error())
 			}
 			resolveMap[hp] = target
+		case a == "--connect-to":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --connect-to (want host1:port1:host2:port2)")
+			}
+			src, dst, err := httpclient.ParseConnectToSpec(v)
+			if err != nil {
+				return usageErr(err.Error())
+			}
+			connectToMap[src] = dst
 		case a == "-v" || a == "--trace":
 			traceOut = true
 		case a == "--json":
@@ -379,6 +609,9 @@ func cmdRequest(defaultMethod string, args []string) int {
 	if rawURL == "" {
 		return usageErr("missing URL (example: pulse get https://api.example.com/health)")
 	}
+	if forceGet {
+		method = http.MethodGet
+	}
 	if method == "" {
 		method = http.MethodGet
 	}
@@ -393,6 +626,30 @@ func cmdRequest(defaultMethod string, args []string) int {
 	}
 	rawURL = collection.Interpolate(rawURL, vars)
 	basicAuth = collection.Interpolate(basicAuth, vars)
+	if useNetrc && basicAuth == "" {
+		uTmp := rawURL
+		if !strings.Contains(uTmp, "://") {
+			uTmp = "https://" + uTmp
+		}
+		if pu, err := url.Parse(uTmp); err == nil && pu.Hostname() != "" {
+			if nu, np, ok := httpclient.LookupNetrc(netrcFile, pu.Hostname()); ok {
+				basicAuth = nu + ":" + np
+			}
+		}
+	}
+	if remoteName && outputFile == "" {
+		uTmp := rawURL
+		if !strings.Contains(uTmp, "://") {
+			uTmp = "https://" + uTmp
+		}
+		if pu, err := url.Parse(uTmp); err == nil {
+			base := path.Base(pu.Path)
+			if base == "" || base == "/" || base == "." {
+				base = "index.html"
+			}
+			outputFile = filepath.Base(base)
+		}
+	}
 	for k, vals := range headers {
 		for i, v := range vals {
 			vals[i] = collection.Interpolate(v, vars)
@@ -408,26 +665,36 @@ func cmdRequest(defaultMethod string, args []string) int {
 			vals[i] = collection.Interpolate(v, vars)
 		}
 	}
-	for _, vals := range urlEncoded {
-		for i, v := range vals {
-			vals[i] = collection.Interpolate(v, vars)
-		}
-	}
 	for i := range formFields {
 		formFields[i].Value = collection.Interpolate(formFields[i].Value, vars)
 	}
 
-	var bodyReader io.Reader
-	if len(urlEncoded) > 0 {
-		encoded := urlEncoded.Encode()
-		bodyReader = strings.NewReader(encoded)
-		if headers.Get("Content-Type") == "" {
-			headers.Set("Content-Type", "application/x-www-form-urlencoded")
+	var (
+		bodyReader io.Reader
+		bodyFile   *os.File
+	)
+	defer func() {
+		if bodyFile != nil {
+			_ = bodyFile.Close()
 		}
-	} else if hasData {
-		const maxStdinBody = 32 * 1024 * 1024
-		switch {
-		case dataStr == "@-" || dataStr == "-":
+	}()
+
+	if uploadFile != "" {
+		if uploadFile == "-" {
+			bodyReader = os.Stdin
+		} else {
+			f, err := os.Open(uploadFile)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "open upload file:", err)
+				return agent.ExitUsage
+			}
+			bodyFile = f
+			bodyReader = f
+		}
+	} else if len(dataParts) > 0 || len(urlEncodedParts) > 0 {
+		// Handle single streaming `@file` or `@-` cleanly in O(1) RAM (without corrupting templates with os.Environ()!).
+		if len(dataParts) == 1 && len(urlEncodedParts) == 0 && !dataRawMode && (dataParts[0] == "@-" || dataParts[0] == "-") {
+			const maxStdinBody = 32 * 1024 * 1024
 			b, err := io.ReadAll(io.LimitReader(os.Stdin, maxStdinBody+1))
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "read stdin:", err)
@@ -442,30 +709,70 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if headers.Get("Content-Type") == "" && (bytes.HasPrefix(trim, []byte("{")) || bytes.HasPrefix(trim, []byte("["))) {
 				headers.Set("Content-Type", "application/json")
 			}
-		case strings.HasPrefix(dataStr, "@"):
-			filePath := dataStr[1:]
-			b, err := os.ReadFile(filePath)
+		} else if len(dataParts) == 1 && len(urlEncodedParts) == 0 && !dataRawMode && strings.HasPrefix(dataParts[0], "@") {
+			filePath := dataParts[0][1:]
+			f, err := os.Open(filePath)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "read body file:", err)
 				return agent.ExitUsage
 			}
-			// Avoid corrupting binary files with {{var}} interpolation.
-			if bytes.IndexByte(b, 0) >= 0 {
-				bodyReader = bytes.NewReader(b)
+			bodyFile = f
+			// Sniff first 512 bytes for JSON Content-Type without loading entire file into RAM.
+			var sniff [512]byte
+			n, _ := f.Read(sniff[:])
+			if _, sErr := f.Seek(0, io.SeekStart); sErr != nil {
+				bodyReader = io.MultiReader(bytes.NewReader(sniff[:n]), f)
 			} else {
-				expanded := collection.Interpolate(string(b), vars)
-				bodyReader = strings.NewReader(expanded)
-				trim := strings.TrimSpace(expanded)
-				if headers.Get("Content-Type") == "" && (strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[")) {
+				bodyReader = f
+			}
+			if !dataBinaryMode && headers.Get("Content-Type") == "" {
+				trim := bytes.TrimSpace(sniff[:n])
+				if bytes.HasPrefix(trim, []byte("{")) || bytes.HasPrefix(trim, []byte("[")) {
 					headers.Set("Content-Type", "application/json")
 				}
 			}
-		default:
-			expanded := collection.Interpolate(dataStr, vars)
-			bodyReader = strings.NewReader(expanded)
-			trim := strings.TrimSpace(expanded)
-			if headers.Get("Content-Type") == "" && (strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[")) {
-				headers.Set("Content-Type", "application/json")
+		} else {
+			var combined []string
+			for _, part := range dataParts {
+				if !dataRawMode && !dataBinaryMode && strings.HasPrefix(part, "@") && len(part) > 1 {
+					b, err := os.ReadFile(part[1:])
+					if err != nil {
+						fmt.Fprintln(os.Stderr, "read body file:", err)
+						return agent.ExitUsage
+					}
+					combined = append(combined, string(b))
+				} else if dataRawMode || dataBinaryMode {
+					combined = append(combined, part)
+				} else {
+					combined = append(combined, collection.Interpolate(part, vars))
+				}
+			}
+			for _, uep := range urlEncodedParts {
+				enc, err := encodeDataURLEncode(collection.Interpolate(uep, vars))
+				if err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					return agent.ExitUsage
+				}
+				combined = append(combined, enc)
+			}
+			joined := strings.Join(combined, "&")
+			if forceGet {
+				// -G/--get appends -d / --data-urlencode to URL query string instead of request body.
+				if strings.Contains(rawURL, "?") {
+					rawURL += "&" + joined
+				} else {
+					rawURL += "?" + joined
+				}
+			} else {
+				bodyReader = strings.NewReader(joined)
+				trim := strings.TrimSpace(joined)
+				if headers.Get("Content-Type") == "" {
+					if strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[") {
+						headers.Set("Content-Type", "application/json")
+					} else if len(urlEncodedParts) > 0 || len(dataParts) > 1 || (strings.Contains(trim, "=") && !strings.ContainsAny(trim, "\n<")) {
+						headers.Set("Content-Type", "application/x-www-form-urlencoded")
+					}
+				}
 			}
 		}
 	}
@@ -482,25 +789,38 @@ func cmdRequest(defaultMethod string, args []string) int {
 		URL:             rawURL,
 		Query:           query,
 		Headers:         headers,
+		RemoveHeaders:   removeHeaders,
 		Body:            bodyReader,
 		FormFields:      formFields,
 		BasicAuth:       basicAuth,
 		Timeout:         timeout,
+		ConnectTimeout:  connectTimeout,
 		FollowRedirects: follow,
 		MaxRedirects:    maxRedirs,
 		Insecure:        insecure,
+		MinTLSVersion:   minTLS,
+		MaxTLSVersion:   maxTLS,
 		ForceHTTP1:      forceHTTP1,
 		IPVersion:       ipVersion,
 		DNSServer:       dnsServer,
 		Resolve:         resolveMap,
+		ConnectTo:       connectToMap,
 		CertFile:        certFile,
 		KeyFile:         keyFile,
 		CACertFile:      caCertFile,
 		ProxyURL:        proxyURL,
+		ProxyUser:       proxyUser,
+		NoProxy:         noProxy,
 		UnixSocket:      unixSocket,
-		CookieFile:      cookieFile,
+		CookieIn:        cookieIn,
+		CookieOut:       cookieOut,
 		Retries:         retries,
+		RetryDelay:      retryDelay,
 		OutputFile:      outputFile,
+		Range:           rangeSpec,
+		ResumeAt:        resumeAt,
+		ResumeAuto:      resumeAuto,
+		CursorParam:     cursorParam,
 	}
 
 	client := httpclient.NewClient()
@@ -544,11 +864,22 @@ func cmdRequest(defaultMethod string, args []string) int {
 
 	var analysis *shrink.Analysis
 	res, err := client.Do(context.Background(), reqObj, st, redactor, func(meta store.EntryMeta, body io.Reader) error {
-		if statusOnly {
+		if statusOnly || (outputFile != "" && writeOutFmt != "") {
 			_, _ = io.Copy(io.Discard, body)
 			return nil
 		}
 		if rawBodyOnly {
+			if failHTTP && meta.StatusCode >= 400 {
+				_, _ = io.Copy(io.Discard, body)
+				return nil
+			}
+			if includeHeaders {
+				writeRawHeaders(os.Stdout, meta)
+			}
+			if noRedact {
+				_, cErr := io.Copy(os.Stdout, body)
+				return cErr
+			}
 			rw := redactor.NewRedactingWriter(os.Stdout)
 			if _, cErr := io.Copy(rw, body); cErr != nil {
 				return cErr
@@ -567,13 +898,21 @@ func cmdRequest(defaultMethod string, args []string) int {
 		return aErr
 	})
 	if err != nil {
-		var reqErr *httpclient.RequestError
-		if errors.As(err, &reqErr) {
-			fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(reqErr.Error())))
-		} else {
-			fmt.Fprintln(os.Stderr, "ERR_TRANSPORT:", security.StripANSI(redactor.RedactString(err.Error())))
+		if !silentMode {
+			var reqErr *httpclient.RequestError
+			if errors.As(err, &reqErr) {
+				fmt.Fprintln(os.Stderr, security.StripANSI(redactor.RedactString(reqErr.Error())))
+			} else {
+				fmt.Fprintln(os.Stderr, "ERR_TRANSPORT:", security.StripANSI(redactor.RedactString(err.Error())))
+			}
 		}
 		return agent.ExitNetwork
+	}
+
+	if dumpHeaderFile != "" {
+		if dErr := dumpHeadersToFile(dumpHeaderFile, res.Meta); dErr != nil {
+			fmt.Fprintln(os.Stderr, "dump headers:", dErr)
+		}
 	}
 
 	if statusOnly {
@@ -584,6 +923,16 @@ func cmdRequest(defaultMethod string, args []string) int {
 		return agent.ExitOK
 	}
 	if rawBodyOnly {
+		if writeOutFmt != "" {
+			fmt.Print(formatWriteOut(writeOutFmt, res))
+		}
+		if failHTTP && res.Meta.StatusCode >= 400 {
+			return agent.ExitHTTP
+		}
+		return agent.ExitOK
+	}
+	if writeOutFmt != "" && outputFile != "" {
+		fmt.Print(formatWriteOut(writeOutFmt, res))
 		if failHTTP && res.Meta.StatusCode >= 400 {
 			return agent.ExitHTTP
 		}
@@ -662,7 +1011,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 		JSONOut:   jsonOut,
 		Trace:     traceOut,
 	})
-	if outputFile != "" {
+	if outputFile != "" && outputFile != "-" {
 		out += fmt.Sprintf("\nsaved: %s (%d bytes)", outputFile, res.Meta.BodySize)
 	}
 	redactedOut := redactor.RedactString(out)
@@ -672,11 +1021,120 @@ func cmdRequest(defaultMethod string, args []string) int {
 		st.RecordSavings(rawTok, outTok)
 	}
 	fmt.Println(redactedOut)
+	if writeOutFmt != "" {
+		fmt.Print(formatWriteOut(writeOutFmt, res))
+	}
 
 	if failHTTP && res.Meta.StatusCode >= 400 {
 		return agent.ExitHTTP
 	}
 	return agent.ExitOK
+}
+
+func isCacheRefToken(s string) bool {
+	if s == "@last" || s == "@prev" || strings.HasPrefix(s, "@-") {
+		return true
+	}
+	return strings.HasPrefix(s, "r_") && len(s) >= 8
+}
+
+func encodeDataURLEncode(spec string) (string, error) {
+	if strings.HasPrefix(spec, "=") {
+		return url.QueryEscape(spec[1:]), nil
+	}
+	if strings.HasPrefix(spec, "@") && len(spec) > 1 {
+		b, err := os.ReadFile(spec[1:])
+		if err != nil {
+			return "", fmt.Errorf("read --data-urlencode file %s: %w", spec[1:], err)
+		}
+		return url.QueryEscape(string(b)), nil
+	}
+	if k, rest, ok := strings.Cut(spec, "@"); ok && k != "" && !strings.Contains(k, "=") {
+		b, err := os.ReadFile(rest)
+		if err != nil {
+			return "", fmt.Errorf("read --data-urlencode file %s: %w", rest, err)
+		}
+		return k + "=" + url.QueryEscape(string(b)), nil
+	}
+	if k, v, ok := strings.Cut(spec, "="); ok {
+		return k + "=" + url.QueryEscape(v), nil
+	}
+	return url.QueryEscape(spec), nil
+}
+
+func writeRawHeaders(w io.Writer, meta store.EntryMeta) {
+	proto := "HTTP/1.1"
+	if meta.Trace != nil && meta.Trace.Proto != "" {
+		proto = meta.Trace.Proto
+	}
+	fmt.Fprintf(w, "%s %s\r\n", proto, meta.Status)
+	keys := make([]string, 0, len(meta.Headers))
+	for k := range meta.Headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, v := range meta.Headers[k] {
+			fmt.Fprintf(w, "%s: %s\r\n", k, v)
+		}
+	}
+	fmt.Fprint(w, "\r\n")
+}
+
+func dumpHeadersToFile(path string, meta store.EntryMeta) error {
+	var buf bytes.Buffer
+	writeRawHeaders(&buf, meta)
+	if path == "-" {
+		_, err := os.Stdout.Write(buf.Bytes())
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o600)
+}
+
+func formatWriteOut(tmpl string, res *httpclient.Result) string {
+	m := res.Meta
+	proto, remoteIP := "", ""
+	numRedirs := 0
+	if m.Trace != nil {
+		proto = m.Trace.Proto
+		remoteIP = m.Trace.RemoteAddr
+		numRedirs = len(m.Trace.Redirects)
+	}
+	scheme := ""
+	if u, err := url.Parse(m.URL); err == nil {
+		scheme = u.Scheme
+	}
+	sec := func(ms int64) string { return fmt.Sprintf("%.6f", float64(ms)/1000.0) }
+	vars := map[string]string{
+		"http_code":          strconv.Itoa(m.StatusCode),
+		"response_code":      strconv.Itoa(m.StatusCode),
+		"time_namelookup":    sec(m.Timings.DNSMs),
+		"time_connect":       sec(m.Timings.ConnectMs),
+		"time_appconnect":    sec(m.Timings.TLSMs),
+		"time_starttransfer": sec(m.Timings.TTFBMs),
+		"time_total":         sec(m.Timings.TotalMs),
+		"size_download":      strconv.FormatInt(m.BodySize, 10),
+		"url_effective":      m.URL,
+		"content_type":       m.ContentType,
+		"num_redirects":      strconv.Itoa(numRedirs),
+		"remote_ip":          remoteIP,
+		"http_version":       proto,
+		"scheme":             scheme,
+		"method":             m.Method,
+		"ref":                m.ID,
+	}
+	if strings.Contains(tmpl, "%{json}") {
+		jb, _ := json.Marshal(vars)
+		vars["json"] = string(jb)
+	}
+	out := tmpl
+	out = strings.ReplaceAll(out, `\n`, "\n")
+	out = strings.ReplaceAll(out, `\t`, "\t")
+	out = strings.ReplaceAll(out, `\r`, "\r")
+	for k, v := range vars {
+		out = strings.ReplaceAll(out, "%{"+k+"}", v)
+	}
+	return out
 }
 
 func cmdBatch(args []string) int {
@@ -686,45 +1144,124 @@ func cmdBatch(args []string) int {
 		url    string
 	}
 	var (
-		items    []item
-		headers  = make(http.Header)
-		timeout  = httpclient.DefaultTimeout
-		insecure bool
-		jsonOut  bool
+		items      []item
+		headers    = make(http.Header)
+		timeout    = httpclient.DefaultTimeout
+		insecure   bool
+		jsonOut    bool
+		basicAuth  string
+		proxyURL   string
+		dnsServer  string
+		resolveMap = make(map[string]string)
+		ipVersion  int
+		forceHTTP1 bool
+		certFile   string
+		keyFile    string
+		caCertFile string
+		retries    int
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		nextV := func() (string, bool) {
+			if i+1 < len(args) {
+				i++
+				return args[i], true
+			}
+			return "", false
+		}
 		switch {
 		case a == "-H" || a == "--header":
-			if i+1 >= len(args) {
+			v, ok := nextV()
+			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			i++
-			k, v, ok := strings.Cut(args[i], ":")
+			k, val, ok := strings.Cut(v, ":")
 			if !ok {
-				return usageErr("invalid header (want 'Key: Value'): " + args[i])
+				return usageErr("invalid header (want 'Key: Value'): " + v)
 			}
-			headers.Add(strings.TrimSpace(k), strings.TrimSpace(v))
-		case a == "--timeout":
-			if i+1 >= len(args) {
-				return usageErr("missing value for --timeout")
+			headers.Add(strings.TrimSpace(k), strings.TrimSpace(val))
+		case a == "--timeout" || a == "-m":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for " + a)
 			}
-			i++
-			d, err := time.ParseDuration(args[i])
+			d, err := parseDurationFlex(v)
 			if err != nil {
-				return usageErr("invalid --timeout: " + err.Error())
+				return usageErr("invalid " + a + ": " + err.Error())
 			}
 			timeout = d
+		case a == "-u" || a == "--user":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			basicAuth = v
+		case a == "-x" || a == "--proxy":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for " + a)
+			}
+			proxyURL = v
+		case a == "--dns-server":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for --dns-server")
+			}
+			dnsServer = v
+		case a == "--resolve":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for --resolve")
+			}
+			hp, dst, err := httpclient.ParseResolveSpec(v)
+			if err != nil {
+				return usageErr(err.Error())
+			}
+			resolveMap[hp] = dst
+		case a == "--cert":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for --cert")
+			}
+			certFile = v
+		case a == "--key":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for --key")
+			}
+			keyFile = v
+		case a == "--cacert":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for --cacert")
+			}
+			caCertFile = v
+		case a == "--retry":
+			v, ok := nextV()
+			if !ok {
+				return usageErr("missing value for --retry")
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return usageErr("invalid --retry: " + v)
+			}
+			retries = n
+		case a == "-4" || a == "--ipv4":
+			ipVersion = 4
+		case a == "-6" || a == "--ipv6":
+			ipVersion = 6
+		case a == "--http1.1":
+			forceHTTP1 = true
 		case a == "-k" || a == "--insecure":
 			insecure = true
 		case a == "--json":
 			jsonOut = true
 		case isHTTPMethodToken(a):
-			if i+1 >= len(args) {
+			v, ok := nextV()
+			if !ok {
 				return usageErr("missing URL after " + a)
 			}
-			i++
-			items = append(items, item{method: strings.ToUpper(a), url: args[i]})
+			items = append(items, item{method: strings.ToUpper(a), url: v})
 		case strings.HasPrefix(a, "-"):
 			return usageErr("unknown flag: " + a)
 		default:
@@ -779,6 +1316,16 @@ func cmdBatch(args []string) int {
 				Method:          target.method,
 				URL:             u,
 				Headers:         headers.Clone(),
+				BasicAuth:       collection.Interpolate(basicAuth, vars),
+				ProxyURL:        proxyURL,
+				DNSServer:       dnsServer,
+				Resolve:         resolveMap,
+				IPVersion:       ipVersion,
+				ForceHTTP1:      forceHTTP1,
+				CertFile:        certFile,
+				KeyFile:         keyFile,
+				CACertFile:      caCertFile,
+				Retries:         retries,
 				Timeout:         timeout,
 				FollowRedirects: true,
 				Insecure:        insecure,

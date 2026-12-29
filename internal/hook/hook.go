@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/lux0ra/pulse/internal/curl"
+	"github.com/lux0ra/pulse/internal/fsutil"
+	"github.com/lux0ra/pulse/internal/security"
 )
 
 // Target describes an AI agent hook configuration file that Pulse can manage.
@@ -305,32 +307,36 @@ func CheckCommand(cmd string) CheckResult {
 		return CheckResult{}
 	}
 
+	// Strip heredoc bodies (`<<EOF ... EOF`) so creating scripts/Dockerfiles containing curl isn't falsely blocked!
+	cleaned := stripHeredocs(cmd)
 	// Split shell chains (&&, ||, ;) while respecting quotes.
-	chains := splitShellChains(cmd)
+	chains := splitShellChains(cleaned)
 	for _, chain := range chains {
 		pipeSegs := splitPipes(chain)
 		if len(pipeSegs) == 0 {
 			continue
 		}
-		first := strings.TrimSpace(pipeSegs[0])
-		if !startsWithCurl(first) {
-			continue
-		}
-		// Allow installer / script / archive pipes: curl ... | sh / bash / zsh / python / tar / sudo ...
-		if len(pipeSegs) > 1 && isAllowedPipeTarget(pipeSegs[1]) {
-			continue
-		}
-		// Allow non-API curl invocations: --version, --help, file downloads (-o file / -O), uploads (-T)
-		if isAllowedCurlInvocation(first) {
-			continue
-		}
+		for segIdx, rawSeg := range pipeSegs {
+			seg := extractCurlSubcommand(strings.TrimSpace(rawSeg))
+			if seg == "" {
+				continue
+			}
+			// Allow installer / script / archive pipes: curl ... | sh / bash / tar / ...
+			if segIdx+1 < len(pipeSegs) && isAllowedPipeTarget(pipeSegs[segIdx+1]) {
+				continue
+			}
+			// Allow non-API curl invocations: --version, --help, file downloads (-o file / -O), uploads (-T), unsupported protocols
+			if isAllowedCurlInvocation(seg) {
+				continue
+			}
 
-		suggestion := buildPulseSuggestion(first)
-		msg := fmt.Sprintf("Use `pulse` instead of `curl` to save tokens (bypass with `# pulse:allow-curl`).\nTry: %s", suggestion)
-		return CheckResult{
-			Blocked:    true,
-			Suggestion: suggestion,
-			Message:    msg,
+			suggestion := buildPulseSuggestion(seg)
+			msg := fmt.Sprintf("Use `pulse` instead of `curl` to save tokens (bypass with `# pulse:allow-curl`).\nTry: %s", suggestion)
+			return CheckResult{
+				Blocked:    true,
+				Suggestion: suggestion,
+				Message:    msg,
+			}
 		}
 	}
 
@@ -347,18 +353,47 @@ func FormatCursorDeny(res CheckResult) string {
 	return string(b)
 }
 
+func extractCurlSubcommand(seg string) string {
+	seg = strings.TrimSpace(seg)
+	if seg == "" {
+		return ""
+	}
+	// Strip surrounding subshell parens `(curl ...)`
+	if strings.HasPrefix(seg, "(") && strings.HasSuffix(seg, ")") {
+		seg = strings.TrimSpace(seg[1 : len(seg)-1])
+	}
+	// Detect command substitution like `OUT=$(curl -s https://...)`
+	if idx := strings.Index(seg, "$("); idx >= 0 {
+		inner := seg[idx+2:]
+		if end := strings.LastIndexByte(inner, ')'); end > 0 {
+			cand := strings.TrimSpace(inner[:end])
+			if startsWithCurl(cand) {
+				return cand
+			}
+		}
+	}
+	if startsWithCurl(seg) {
+		return seg
+	}
+	return ""
+}
+
 func startsWithCurl(seg string) bool {
 	tokens := simpleShellFields(seg)
 	idx := 0
-	// Skip leading ENV=val assignments and wrappers like `command` or `time`.
+	// Skip leading ENV=val assignments and common shell wrappers (`command`, `time`, `env`, `sudo`, `timeout N`).
 	for idx < len(tokens) {
 		t := tokens[idx]
 		if strings.Contains(t, "=") && !strings.HasPrefix(t, "-") {
 			idx++
 			continue
 		}
-		if t == "command" || t == "time" || t == "env" {
+		if t == "command" || t == "time" || t == "env" || t == "sudo" || t == "nohup" {
 			idx++
+			continue
+		}
+		if t == "timeout" && idx+1 < len(tokens) {
+			idx += 2
 			continue
 		}
 		break
@@ -390,7 +425,22 @@ func isAllowedPipeTarget(nextSeg string) bool {
 	}
 	bin := filepath.Base(tokens[idx])
 	switch bin {
-	case "sh", "bash", "zsh", "dash", "fish", "ksh", "python", "python3", "perl", "ruby", "node", "tar", "gzip", "gunzip", "unzip", "xz", "bzip2", "gpg", "tee":
+	case "sh", "bash", "zsh", "dash", "fish", "ksh", "perl", "ruby", "tar", "gzip", "gunzip", "unzip", "xz", "bzip2", "gpg":
+		return true
+	case "python", "python3":
+		// Allow `curl installer.py | python3` but catch `curl api | python3 -m json.tool` or `-c ...`!
+		for _, a := range tokens[idx+1:] {
+			if a == "-m" || a == "-c" || strings.Contains(a, "json") {
+				return false
+			}
+		}
+		return true
+	case "node":
+		for _, a := range tokens[idx+1:] {
+			if a == "-e" || a == "-p" {
+				return false
+			}
+		}
 		return true
 	}
 	return false
@@ -398,13 +448,20 @@ func isAllowedPipeTarget(nextSeg string) bool {
 
 func isAllowedCurlInvocation(seg string) bool {
 	tokens := simpleShellFields(seg)
-	hasURL := false
+	hasCandidateURL := false
+	// Curl short flags that consume the remainder of the token (or next arg) as a value.
+	valueShorts := "XHduAxUFmowbcDerTCKE"
 	for i := 0; i < len(tokens); i++ {
 		t := tokens[i]
+		if i == 0 && (filepath.Base(t) == "curl" || filepath.Base(t) == "curl.exe") {
+			continue
+		}
 		switch {
 		case t == "-V" || t == "--version" || t == "-h" || t == "--help":
 			return true
 		case t == "-O" || t == "--remote-name" || t == "--remote-name-all" || t == "-T" || t == "--upload-file" || t == "-C" || t == "--continue-at":
+			return true
+		case t == "--http3" || t == "--http3-only" || t == "--ntlm" || t == "--negotiate" || t == "--digest" || t == "--socks4" || t == "--socks4a":
 			return true
 		case t == "-o" || t == "--output":
 			if i+1 < len(tokens) {
@@ -412,35 +469,145 @@ func isAllowedCurlInvocation(seg string) bool {
 				if target != "-" && target != "/dev/null" {
 					return true
 				}
+				i++
 			}
 		case strings.HasPrefix(t, "--output="):
 			target := strings.TrimPrefix(t, "--output=")
 			if target != "-" && target != "/dev/null" {
 				return true
 			}
-		case strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && len(t) > 2:
-			// Combined short flags like -LO, -fSLO, -sLo file.tar.gz
-			flags := t[1:]
-			if strings.ContainsAny(flags, "OVhTC") {
-				return true
+		case strings.HasPrefix(t, "--url="):
+			u := strings.TrimPrefix(t, "--url=")
+			if isHTTPishURL(u) {
+				hasCandidateURL = true
 			}
-			if idx := strings.IndexByte(flags, 'o'); idx >= 0 {
-				var target string
-				if idx < len(flags)-1 {
-					target = flags[idx+1:]
-				} else if i+1 < len(tokens) {
-					target = tokens[i+1]
+		case t == "--url":
+			if i+1 < len(tokens) {
+				if isHTTPishURL(tokens[i+1]) {
+					hasCandidateURL = true
 				}
-				if target != "" && target != "-" && target != "/dev/null" {
+				i++
+			}
+		case strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && len(t) >= 2:
+			// Walk short flag cluster char-by-char and stop at the first value-taking flag
+			// so `-XPOST`, `-XPUT`, `-XDELETE`, `-H"Content-Type:..."` never match `O`/`T`/`C`!
+			flags := t[1:]
+			for j := 0; j < len(flags); j++ {
+				ch := flags[j]
+				if ch == 'O' || ch == 'V' || ch == 'h' || ch == 'T' || ch == 'C' {
 					return true
 				}
+				if ch == 'o' {
+					var target string
+					if j+1 < len(flags) {
+						target = flags[j+1:]
+					} else if i+1 < len(tokens) {
+						i++
+						target = tokens[i]
+					}
+					if target != "" && target != "-" && target != "/dev/null" {
+						return true
+					}
+					break
+				}
+				if strings.IndexByte(valueShorts, ch) >= 0 {
+					if j+1 >= len(flags) && i+1 < len(tokens) {
+						i++ // skip separate value argument
+					}
+					break
+				}
 			}
-		case strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://"):
-			hasURL = true
+		case strings.HasPrefix(t, "--"):
+			// Skip known long flags' value args if no '='
+			if !strings.Contains(t, "=") && isLongValueFlag(t) && i+1 < len(tokens) {
+				i++
+			}
+		default:
+			if isNonHTTPProtocol(t) {
+				return true
+			}
+			if isHTTPishURL(t) {
+				hasCandidateURL = true
+			}
 		}
 	}
-	// If there is no HTTP(S) URL (e.g., ftp:// or empty), don't block.
-	return !hasURL
+	return !hasCandidateURL
+}
+
+func isNonHTTPProtocol(s string) bool {
+	ls := strings.ToLower(s)
+	for _, p := range []string{"ftp://", "ftps://", "sftp://", "scp://", "smtp://", "smtps://", "imap://", "pop3://", "file://", "dict://", "ldap://", "telnet://"} {
+		if strings.HasPrefix(ls, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTTPishURL(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	ls := strings.ToLower(s)
+	if strings.HasPrefix(ls, "http://") || strings.HasPrefix(ls, "https://") {
+		return true
+	}
+	if isNonHTTPProtocol(ls) {
+		return false
+	}
+	// Catch `localhost:8080/api`, `127.0.0.1:3000`, `api.github.com/users`, `$URL`, `${API_URL}/v1`
+	if strings.HasPrefix(ls, "localhost") || strings.HasPrefix(ls, "127.0.0.1") || strings.HasPrefix(s, "$") {
+		return true
+	}
+	if strings.Contains(s, ".") && !strings.HasPrefix(s, ".") && !strings.HasPrefix(s, "/") {
+		return true
+	}
+	return false
+}
+
+func isLongValueFlag(f string) bool {
+	switch f {
+	case "--request", "--header", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode",
+		"--json", "--form", "--form-string", "--user", "--oauth2-bearer", "--proxy", "--proxy-user",
+		"--user-agent", "--cookie", "--cookie-jar", "--referer", "--max-time", "--connect-timeout",
+		"--cert", "--key", "--cacert", "--unix-socket", "--resolve", "--connect-to", "--write-out",
+		"--dump-header", "--range", "--retry", "--retry-delay", "--max-redirs", "--noproxy", "--config":
+		return true
+	}
+	return false
+}
+
+func stripHeredocs(s string) string {
+	if !strings.Contains(s, "<<") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	var out []string
+	var delim string
+	for _, line := range lines {
+		if delim != "" {
+			if strings.TrimSpace(line) == delim {
+				delim = ""
+			}
+			continue
+		}
+		out = append(out, line)
+		if idx := strings.Index(line, "<<"); idx >= 0 {
+			rest := line[idx+2:]
+			if strings.HasPrefix(rest, "<") {
+				continue // here-string <<<
+			}
+			rest = strings.TrimLeft(rest, "- \t")
+			fields := strings.Fields(rest)
+			if len(fields) > 0 {
+				d := strings.Trim(fields[0], `'"`)
+				if d != "" {
+					delim = d
+				}
+			}
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func buildPulseSuggestion(curlCmd string) string {
@@ -448,27 +615,54 @@ func buildPulseSuggestion(curlCmd string) string {
 	if err != nil || parsed == nil || parsed.URL == "" {
 		return "pulse GET <url>  (or pulse_request MCP tool)"
 	}
+	red := security.NewRedactor()
 	var b strings.Builder
 	b.WriteString("pulse ")
-	b.WriteString(parsed.Method)
+	b.WriteString(strings.ToUpper(parsed.Method))
 	b.WriteString(" ")
-	b.WriteString(shellQuote(parsed.URL))
+	b.WriteString(shellQuote(red.RedactURL(parsed.URL)))
 	hKeys := make([]string, 0, len(parsed.Headers))
 	for k := range parsed.Headers {
 		hKeys = append(hKeys, k)
 	}
 	sort.Strings(hKeys)
 	for _, k := range hKeys {
+		v := parsed.Headers[k]
+		if security.IsSensitiveHeader(k) {
+			v = "${" + strings.ToUpper(strings.ReplaceAll(k, "-", "_")) + "}"
+		}
 		b.WriteString(" -H ")
-		b.WriteString(shellQuote(k + ": " + parsed.Headers[k]))
+		b.WriteString(shellQuote(k + ": " + v))
+	}
+	if parsed.BasicAuth != "" {
+		b.WriteString(" -u '${USER}:${PASS}'")
+	}
+	if parsed.ProxyURL != "" {
+		b.WriteString(" --proxy ")
+		b.WriteString(shellQuote(red.RedactURL(parsed.ProxyURL)))
+	}
+	for _, f := range parsed.FormFields {
+		b.WriteString(" -F ")
+		b.WriteString(shellQuote(f))
 	}
 	if parsed.Body != "" {
-		body := parsed.Body
+		body := red.RedactString(parsed.Body)
 		if len(body) > 120 {
-			body = body[:117] + "..."
+			cut := 117
+			for cut > 0 && (body[cut]&0xC0) == 0x80 {
+				cut--
+			}
+			body = body[:cut] + "..."
 		}
-		b.WriteString(" -d ")
+		flag := " -d "
+		if parsed.DataRaw && strings.HasPrefix(body, "@") {
+			flag = " --data-raw "
+		}
+		b.WriteString(flag)
 		b.WriteString(shellQuote(body))
+	}
+	if parsed.Insecure {
+		b.WriteString(" -k")
 	}
 	return b.String()
 }
@@ -629,32 +823,5 @@ func writeJSONAtomic(path string, v any) error {
 	if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
 		path = real
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".pulse-hook-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	_ = os.Chmod(tmpPath, 0o600)
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return fsutil.AtomicWriteFile(path, b, 0o600)
 }

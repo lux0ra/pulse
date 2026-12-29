@@ -19,15 +19,17 @@ const (
 
 // DiffResult holds a compact semantic diff between two cached responses.
 type DiffResult struct {
-	FromID    string   `json:"from_id"`
-	ToID      string   `json:"to_id"`
-	Same      bool     `json:"same"`
-	MetaDiffs []string `json:"meta_diffs,omitempty"`
-	BodyDiffs []string `json:"body_diffs,omitempty"`
-	Omitted   int      `json:"omitted,omitempty"`
+	FromID     string   `json:"from_id"`
+	ToID       string   `json:"to_id"`
+	Same       bool     `json:"same"`
+	TimingNote string   `json:"timing_note,omitempty"`
+	MetaDiffs  []string `json:"meta_diffs,omitempty"`
+	BodyDiffs  []string `json:"body_diffs,omitempty"`
+	Omitted    int      `json:"omitted,omitempty"`
 }
 
-// Diff compares two responses semantically (status, latency, size, signal headers, JSON paths).
+// Diff compares two responses semantically (status, size, signal headers, JSON paths).
+// Latency differences are recorded in TimingNote without breaking Same=true on identical bodies.
 func Diff(metaA store.EntryMeta, bodyA io.Reader, metaB store.EntryMeta, bodyB io.Reader) (*DiffResult, error) {
 	res := &DiffResult{
 		FromID: metaA.ID,
@@ -41,7 +43,7 @@ func Diff(metaA store.EntryMeta, bodyA io.Reader, metaB store.EntryMeta, bodyB i
 		res.MetaDiffs = append(res.MetaDiffs, fmt.Sprintf("size: %s -> %s", humanBytes(metaA.BodySize), humanBytes(metaB.BodySize)))
 	}
 	if metaA.Timings.TotalMs != metaB.Timings.TotalMs {
-		res.MetaDiffs = append(res.MetaDiffs, fmt.Sprintf("time: %dms -> %dms", metaA.Timings.TotalMs, metaB.Timings.TotalMs))
+		res.TimingNote = fmt.Sprintf("time: %dms -> %dms", metaA.Timings.TotalMs, metaB.Timings.TotalMs)
 	}
 
 	// Compare signal headers.
@@ -207,6 +209,23 @@ func diffJSON(path string, a, b any, diffs *[]string, omitted *int) {
 		if len(va) != len(vb) {
 			record(fmt.Sprintf("~ %s.length: %d -> %d", path, len(va), len(vb)))
 		}
+		// ID-keyed object array diff: prevents prepend/insert index shifts from exploding into 40 noisy diffs!
+		if idKey, mapA, ordA, mapB, ordB, ok := tryIndexObjectsByID(va, vb); ok {
+			for _, id := range ordA {
+				if _, exists := mapB[id]; !exists {
+					record(fmt.Sprintf("- %s[%s=%s]: %s", path, idKey, id, compactAny(mapA[id])))
+				}
+			}
+			for _, id := range ordB {
+				eb := mapB[id]
+				if ea, exists := mapA[id]; !exists {
+					record(fmt.Sprintf("+ %s[%s=%s]: %s", path, idKey, id, compactAny(eb)))
+				} else {
+					diffJSON(fmt.Sprintf("%s[%s=%s]", path, idKey, id), ea, eb, diffs, omitted)
+				}
+			}
+			return
+		}
 		minLen := len(va)
 		if len(vb) < minLen {
 			minLen = len(vb)
@@ -244,10 +263,70 @@ func diffJSON(path string, a, b any, diffs *[]string, omitted *int) {
 		}
 
 	default:
-		if reflect.TypeOf(a) != reflect.TypeOf(b) || fmt.Sprint(a) != fmt.Sprint(b) {
+		if !scalarJSONEqual(a, b) {
 			record(fmt.Sprintf("~ %s: %s -> %s", path, compactAny(a), compactAny(b)))
 		}
 	}
+}
+
+func scalarJSONEqual(a, b any) bool {
+	if isJSONNumber(a) && isJSONNumber(b) {
+		fa, oka := toFloat64(a)
+		fb, okb := toFloat64(b)
+		if oka && okb {
+			return fa == fb
+		}
+	}
+	return reflect.TypeOf(a) == reflect.TypeOf(b) && fmt.Sprint(a) == fmt.Sprint(b)
+}
+
+func tryIndexObjectsByID(va, vb []any) (idKey string, mapA map[string]any, ordA []string, mapB map[string]any, ordB []string, ok bool) {
+	if len(va) == 0 || len(vb) == 0 || len(va) > 500 || len(vb) > 500 {
+		return "", nil, nil, nil, nil, false
+	}
+	candidates := []string{"id", "_id", "uuid", "key", "slug"}
+	for _, cand := range candidates {
+		mA, oA, okA := indexByKey(va, cand)
+		if !okA {
+			continue
+		}
+		mB, oB, okB := indexByKey(vb, cand)
+		if !okB {
+			continue
+		}
+		return cand, mA, oA, mB, oB, true
+	}
+	return "", nil, nil, nil, nil, false
+}
+
+func indexByKey(arr []any, key string) (map[string]any, []string, bool) {
+	m := make(map[string]any, len(arr))
+	ord := make([]string, 0, len(arr))
+	for _, elem := range arr {
+		obj, ok := elem.(map[string]any)
+		if !ok {
+			return nil, nil, false
+		}
+		v, exists := obj[key]
+		if !exists || v == nil {
+			return nil, nil, false
+		}
+		switch v.(type) {
+		case string, json.Number, float64, int, int64:
+		default:
+			return nil, nil, false
+		}
+		id := scalarString(v)
+		if id == "" {
+			return nil, nil, false
+		}
+		if _, dup := m[id]; dup {
+			return nil, nil, false
+		}
+		m[id] = obj
+		ord = append(ord, id)
+	}
+	return m, ord, true
 }
 
 func compactAny(v any) string {
@@ -282,7 +361,13 @@ func FormatDiff(d *DiffResult) string {
 	fmt.Fprintf(&b, "diff %s -> %s", d.FromID, d.ToID)
 	if d.Same {
 		b.WriteString(": identical (no changes)")
+		if d.TimingNote != "" {
+			b.WriteString(" · " + d.TimingNote)
+		}
 		return b.String()
+	}
+	if d.TimingNote != "" {
+		b.WriteString("\n" + d.TimingNote)
 	}
 	for _, m := range d.MetaDiffs {
 		b.WriteString("\n" + m)

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,36 +33,64 @@ const maxMCPMessageBytes = 32 * 1024 * 1024 // 32 MiB soft cap per JSON-RPC mess
 // Server is a lightweight, zero-dependency MCP stdio server exposing Pulse directly to AI agents.
 // It reuses one pooled HTTP client and cache across the entire session for sub-millisecond dispatch.
 type envCacheEntry struct {
-	cwd       string
-	allowOS   bool
-	envMTime  int64
-	locMTime  int64
-	vars      map[string]string
-	secrets   [][2]string
+	cwd      string
+	allowOS  bool
+	envMTime int64
+	locMTime int64
+	vars     map[string]string
+	secrets  [][2]string
 }
 
 type Server struct {
-	version    string
-	client     *httpclient.Client
-	store      *store.Store
-	allowOSEnv bool
-	envMu      sync.Mutex
-	envCache   *envCacheEntry
+	version     string
+	client      *httpclient.Client
+	store       *store.Store
+	allowOSEnv  bool
+	allTools    bool
+	envMu       sync.Mutex
+	envCache    *envCacheEntry
+	schemaMu    sync.Mutex
+	seenSchemas map[string]string // session-scoped schema dedup (resets cleanly on every new MCP session!)
 }
 
 // NewServer constructs an MCP server instance.
 func NewServer(version string, st *store.Store) *Server {
 	return &Server{
-		version: version,
-		client:  httpclient.NewClient(),
-		store:   st,
+		version:     version,
+		client:      httpclient.NewClient(),
+		store:       st,
+		seenSchemas: make(map[string]string),
 	}
 }
 
-// SetAllowOSEnv toggles whether MCP pulse_request may interpolate host os.Environ() variables
-// in addition to project .env files. Default is false for prompt-injection defense.
+// SetAllowOSEnv toggles whether MCP pulse_request / pulse_run may interpolate host os.Environ()
+// variables in addition to project .env files. Default is false for prompt-injection defense.
 func (s *Server) SetAllowOSEnv(allow bool) {
 	s.allowOSEnv = allow
+}
+
+// SetAllTools controls whether tools/list also exposes secondary tools (pulse_history, pulse_load).
+// Default is false to save ~400+ tokens on every conversation turn in eager MCP clients.
+func (s *Server) SetAllTools(all bool) {
+	s.allTools = all
+}
+
+func (s *Server) checkSessionSchema(endpointKey, schema string) (bool, string) {
+	if endpointKey == "" || schema == "" {
+		return false, ""
+	}
+	sum := sha256.Sum256([]byte(schema))
+	hashID := "s_" + hex.EncodeToString(sum[:4])
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.seenSchemas == nil {
+		s.seenSchemas = make(map[string]string)
+	}
+	if prev, ok := s.seenSchemas[endpointKey]; ok && prev == hashID {
+		return true, hashID
+	}
+	s.seenSchemas[endpointKey] = hashID
+	return false, hashID
 }
 
 type rpcID struct {
@@ -201,7 +231,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) rpcResponse {
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": toolDefinitions()}}
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": toolDefinitions(s.allTools)}}
 	case "tools/call":
 		return s.handleToolCall(ctx, req)
 	default:
@@ -297,7 +327,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		var a struct {
 			Method          string            `json:"method"`
 			URL             string            `json:"url"`
-			Headers         flexibleStringMap `json:"headers"`
+			HeadersRaw      json.RawMessage   `json:"headers"`
 			Body            string            `json:"body"`
 			Form            flexibleStringMap `json:"form"`
 			Pick            string            `json:"pick"`
@@ -316,6 +346,23 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "invalid arguments: " + err.Error(), true
+		}
+		// Gracefully handle LLMs passing `headers: "all"|"signal"|"none"` (as in pulse_inspect) instead of headers_mode.
+		var parsedHeaders flexibleStringMap
+		if len(bytes.TrimSpace(a.HeadersRaw)) > 0 {
+			var asMode string
+			if json.Unmarshal(a.HeadersRaw, &asMode) == nil {
+				lm := strings.ToLower(strings.TrimSpace(asMode))
+				if lm == "all" || lm == "signal" || lm == "none" {
+					if a.HeadersMode == "" {
+						a.HeadersMode = lm
+					}
+				} else if err := json.Unmarshal(a.HeadersRaw, &parsedHeaders); err != nil {
+					return "invalid arguments: headers: " + err.Error(), true
+				}
+			} else if err := json.Unmarshal(a.HeadersRaw, &parsedHeaders); err != nil {
+				return "invalid arguments: headers: " + err.Error(), true
+			}
 		}
 		if strings.TrimSpace(a.URL) == "" {
 			return "invalid arguments: url is required", true
@@ -341,7 +388,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			safeOutFile = validated
 		}
 		hdrs := make(http.Header)
-		for rawK, v := range a.Headers {
+		for rawK, v := range parsedHeaders {
 			k := cleanHeaderKey(rawK)
 			if k == "" {
 				continue
@@ -354,7 +401,22 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		var formFields []httpclient.FormField
 		for k, v := range a.Form {
-			formFields = append(formFields, httpclient.FormField{Key: k, Value: collection.Interpolate(v, vars)})
+			expVal := collection.Interpolate(v, vars)
+			// Sandbox Bypass #1 fix: restrict `@filepath` and `<filepath` multipart reads strictly to cwd non-sensitive files!
+			if strings.HasPrefix(expVal, "@") || strings.HasPrefix(expVal, "<") {
+				prefix := expVal[:1]
+				filePart, suffix, hasSemi := strings.Cut(expVal[1:], ";")
+				validated, vErr := validateMCPOutputPath(filePart)
+				if vErr != nil {
+					return "form file blocked by MCP sandbox: " + vErr.Error(), true
+				}
+				if hasSemi {
+					expVal = prefix + validated + ";" + suffix
+				} else {
+					expVal = prefix + validated
+				}
+			}
+			formFields = append(formFields, httpclient.FormField{Key: k, Value: expVal})
 		}
 		req := httpclient.Request{
 			Method:          a.Method,
@@ -383,10 +445,15 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 
 		var prevID string
-		if a.DiffRef != "" && s.store != nil {
-			if pm, err := s.store.Resolve(a.DiffRef); err == nil {
-				prevID = pm.ID
+		if a.DiffRef != "" {
+			if s.store == nil {
+				return "diff_ref requires cache", true
 			}
+			pm, err := s.store.Resolve(a.DiffRef)
+			if err != nil {
+				return "invalid diff_ref: " + err.Error(), true
+			}
+			prevID = pm.ID
 		}
 
 		var analysis *shrink.Analysis
@@ -423,9 +490,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			}
 		}
 
-		if !a.Schema && a.Pick == "" && analysis != nil && analysis.Schema != "" && !agent.OmitRedundantSchema(res.Meta, analysis) && s.store != nil {
+		// Session-scoped schema dedup: only collapses schemas already shown in THIS live MCP session.
+		if !a.Schema && a.Pick == "" && analysis != nil && analysis.Schema != "" && !agent.OmitRedundantSchema(res.Meta, analysis) {
 			epKey := snapshot.KeyFromRequest(res.Meta.Method, res.Meta.URL)
-			if same, hashID := s.store.CheckSchemaSeen(epKey, analysis.Schema); same {
+			if same, hashID := s.checkSessionSchema(epKey, analysis.Schema); same {
 				analysis.Schema = "unchanged (" + hashID + ", schema=true to expand)"
 			}
 		}
@@ -439,7 +507,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		out = red.RedactString(out)
 		if s.store != nil {
-			rawTok := (res.Meta.BodySize + 300) * 10 / 34
+			rawTok := shrink.EstimateRawTokens(res.Meta.BodySize, res.Meta.Headers)
 			s.store.RecordSavings(rawTok, int64(shrink.EstimateTokens(out)))
 		}
 		return out, false
@@ -554,15 +622,23 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 				return "no pulse.yaml collection found", true
 			}
 			a.File = files[0]
+		} else {
+			// Sandbox Bypass #2 fix: restrict collection path to working directory!
+			validated, vErr := validateMCPOutputPath(a.File)
+			if vErr != nil {
+				return "file blocked by MCP sandbox: " + vErr.Error(), true
+			}
+			a.File = validated
 		}
 		col, err := collection.Load(a.File)
 		if err != nil {
 			return err.Error(), true
 		}
 		rep, err := collection.Run(ctx, col, s.client, s.store, collection.RunOptions{
-			Env:      a.Env,
-			Only:     a.Only,
-			FailFast: a.FailFast,
+			Env:            a.Env,
+			Only:           a.Only,
+			FailFast:       a.FailFast,
+			ProjectEnvOnly: !s.allowOSEnv,
 		})
 		if err != nil {
 			return err.Error(), true
@@ -627,6 +703,8 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		if strings.TrimSpace(a.URL) == "" {
 			return "invalid arguments: url is required", true
 		}
+		red := security.NewRedactor()
+		red.RegisterURLSecrets(a.URL)
 		if a.Requests > 10000 {
 			a.Requests = 10000
 		}
@@ -640,15 +718,17 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Concurrency: a.Concurrency,
 		})
 		if err != nil {
-			return security.StripANSI(err.Error()), true
+			return security.StripANSI(red.RedactString(err.Error())), true
 		}
 		return rep.FormatOneLine(), rep.Errors > 0
 
 	case "pulse_batch":
 		var a struct {
+			Headers  flexibleStringMap `json:"headers"`
 			Requests []struct {
-				Method string `json:"method"`
-				URL    string `json:"url"`
+				Method  string            `json:"method"`
+				URL     string            `json:"url"`
+				Headers flexibleStringMap `json:"headers"`
 			} `json:"requests"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
@@ -659,13 +739,25 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		red := security.NewRedactor()
 		vars := s.loadEnvCached(red)
+		baseHdrs := make(http.Header)
+		for rawK, v := range a.Headers {
+			k := cleanHeaderKey(rawK)
+			if k == "" {
+				continue
+			}
+			exp := collection.Interpolate(v, vars)
+			baseHdrs.Set(k, exp)
+			if security.IsSensitiveHeader(k) {
+				red.RegisterHeaderSecrets(k, exp)
+			}
+		}
 		lines := make([]string, len(a.Requests))
 		var failCnt atomic.Int64
 		sem := make(chan struct{}, 16)
 		var wg sync.WaitGroup
 		for i, r := range a.Requests {
 			wg.Add(1)
-			go func(idx int, method, rawU string) {
+			go func(idx int, method, rawU string, reqHdrs flexibleStringMap) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
@@ -673,10 +765,23 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 					method = http.MethodGet
 				}
 				u := collection.Interpolate(rawU, vars)
+				hdrs := baseHdrs.Clone()
+				for rawK, v := range reqHdrs {
+					k := cleanHeaderKey(rawK)
+					if k == "" {
+						continue
+					}
+					exp := collection.Interpolate(v, vars)
+					hdrs.Set(k, exp)
+					if security.IsSensitiveHeader(k) {
+						red.RegisterHeaderSecrets(k, exp)
+					}
+				}
 				var an *shrink.Analysis
 				res, err := s.client.Do(ctx, httpclient.Request{
 					Method:          method,
 					URL:             u,
+					Headers:         hdrs,
 					FollowRedirects: true,
 				}, s.store, red, func(meta store.EntryMeta, body io.Reader) error {
 					x, xErr := shrink.Analyze(meta, body, shrink.Options{MaxTokens: 120})
@@ -689,151 +794,135 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 					return
 				}
 				hint := ""
-				if an != nil && an.Schema != "" {
-					hint = an.Schema
+				if an != nil {
+					switch {
+					case an.ErrorHint != "":
+						hint = an.ErrorHint
+					case an.Schema != "":
+						hint = an.Schema
+					case an.Text != "":
+						hint = strings.ReplaceAll(an.Text, "\n", " ")
+					}
 					if len(hint) > 70 {
 						hint = shrink.SafeUTF8Slice(hint, 67) + "..."
 					}
 				}
 				lines[idx] = security.StripANSI(fmt.Sprintf("%-3d %4dms ref:%-14s %-6s %s %s", res.Meta.StatusCode, res.Meta.Timings.TotalMs, res.Meta.ID, method, res.Meta.URL, hint))
-			}(i, r.Method, r.URL)
+			}(i, r.Method, r.URL, r.Headers)
 		}
 		wg.Wait()
 		allFailed := int(failCnt.Load()) == len(a.Requests)
-		return red.RedactString(strings.Join(lines, "\n")), allFailed
+		return security.WrapUntrusted(red.RedactString(strings.Join(lines, "\n")), security.NewNonce()), allFailed
 
 	default:
 		return "unknown tool: " + name, true
 	}
 }
 
-func toolDefinitions() []map[string]any {
-	return []map[string]any{
+func toolDefinitions(allTools bool) []map[string]any {
+	tools := []map[string]any{
 		{
 			"name":        "pulse_request",
-			"description": "Send a token-efficient HTTP request. Automatically folds JSON arrays, strips HTML noise, redacts secrets, caches full body under ref:r_xxxxxx, and isolates untrusted body content.",
+			"description": "Token-efficient HTTP request; folds JSON/HTML, redacts secrets, caches full body under ref:r_xxxx.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"url"},
 				"properties": map[string]any{
-					"method":           map[string]any{"type": "string", "description": "HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD)"},
-					"url":              map[string]any{"type": "string", "description": "Target URL (supports {{ENV_VAR}})"},
-					"headers":          map[string]any{"type": "object", "description": "Request headers map"},
+					"method":           map[string]any{"type": "string", "description": "GET|POST|PUT|PATCH|DELETE|HEAD"},
+					"url":              map[string]any{"type": "string", "description": "URL (supports {{VAR}})"},
+					"headers":          map[string]any{"type": "object", "description": "Request headers"},
 					"body":             map[string]any{"type": "string", "description": "Request body"},
-					"form":             map[string]any{"type": "object", "description": "Multipart form fields (prefix value with '@' to upload file)"},
-					"pick":             map[string]any{"type": "string", "description": "JSON path selector (e.g. .items[0:3].{id,name})"},
-					"schema":           map[string]any{"type": "boolean", "description": "Return JSON schema only"},
-					"dom":              map[string]any{"type": "boolean", "description": "HTML compact DOM skeleton (#id, .class, href, data-*, folded cards)"},
-					"trace":            map[string]any{"type": "boolean", "description": "Include proto, IP, TLS cert, redirect hops, and phase timings"},
-					"headers_mode":     map[string]any{"type": "string", "description": "Response headers: signal (default) | all | none"},
-					"output_file":      map[string]any{"type": "string", "description": "Stream raw response body directly to file path"},
-					"follow_redirects": map[string]any{"type": "boolean", "description": "Follow HTTP redirects (default true)"},
-					"retries":          map[string]any{"type": "integer", "description": "Retry count on 429/5xx/network errors"},
-					"insecure":         map[string]any{"type": "boolean", "description": "Skip TLS verification"},
-					"max_tokens":       map[string]any{"type": "integer", "description": "Hard output token cap (default 400)"},
-					"diff_ref":         map[string]any{"type": "string", "description": "Semantic diff against cached ref (e.g. @last)"},
-					"paginate":         map[string]any{"type": "boolean", "description": "Follow Link rel=next or next_cursor"},
-					"max_pages":        map[string]any{"type": "integer", "description": "Max pages when paginate=true (default 5)"},
+					"form":             map[string]any{"type": "object", "description": "Multipart fields (@cwd_file to upload)"},
+					"pick":             map[string]any{"type": "string", "description": "JSON filter/pick e.g. .items[status=ok][0:5].{id,name}"},
+					"schema":           map[string]any{"type": "boolean", "description": "JSON schema only"},
+					"dom":              map[string]any{"type": "boolean", "description": "Compact HTML DOM skeleton"},
+					"trace":            map[string]any{"type": "boolean", "description": "Proto/IP/TLS/redirects/timings"},
+					"headers_mode":     map[string]any{"type": "string", "description": "signal|all|none"},
+					"output_file":      map[string]any{"type": "string", "description": "Save raw body to cwd path"},
+					"follow_redirects": map[string]any{"type": "boolean"},
+					"retries":          map[string]any{"type": "integer"},
+					"insecure":         map[string]any{"type": "boolean"},
+					"max_tokens":       map[string]any{"type": "integer", "description": "Token cap (default 400)"},
+					"diff_ref":         map[string]any{"type": "string", "description": "Diff vs cached ref (@last)"},
+					"paginate":         map[string]any{"type": "boolean"},
+					"max_pages":        map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "pulse_inspect",
-			"description": "Inspect a cached HTTP response offline (0ms network time) using --pick, --schema, --grep, or --raw.",
+			"description": "Inspect cached response offline (0ms) via pick, grep, dom, schema, trace, or raw.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"ref":        map[string]any{"type": "string", "description": "Cache handle (@last, @prev, r_xxxxxx)"},
-					"pick":       map[string]any{"type": "string", "description": "JSON path projection (e.g. .users[0:3].{id,email})"},
-					"grep":       map[string]any{"type": "string", "description": "Case-insensitive streaming substring search"},
-					"schema":     map[string]any{"type": "boolean", "description": "Show inferred JSON schema only"},
-					"dom":        map[string]any{"type": "boolean", "description": "HTML compact DOM skeleton"},
-					"trace":      map[string]any{"type": "boolean", "description": "Show proto, IP, TLS cert, redirects, and phase timings"},
-					"headers":    map[string]any{"type": "string", "description": "signal | all | none"},
-					"raw":        map[string]any{"type": "boolean", "description": "Show raw body snippet (budget-capped)"},
-					"max_tokens": map[string]any{"type": "integer", "description": "Hard token budget (default 500)"},
+					"ref":        map[string]any{"type": "string", "description": "@last|@prev|r_xxxx"},
+					"pick":       map[string]any{"type": "string", "description": "JSON filter/pick e.g. .data[k=v][0:5].{id,name}"},
+					"grep":       map[string]any{"type": "string", "description": "Streaming substring search"},
+					"schema":     map[string]any{"type": "boolean"},
+					"dom":        map[string]any{"type": "boolean"},
+					"trace":      map[string]any{"type": "boolean"},
+					"headers":    map[string]any{"type": "string", "description": "signal|all|none"},
+					"raw":        map[string]any{"type": "boolean"},
+					"max_tokens": map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "pulse_diff",
-			"description": "Compute semantic JSON & metadata diff between two cached responses.",
+			"description": "Semantic JSON & metadata diff between two cached refs.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"ref_a":      map[string]any{"type": "string", "description": "Baseline ref (default @prev)"},
-					"ref_b":      map[string]any{"type": "string", "description": "New ref (default @last)"},
-					"max_tokens": map[string]any{"type": "integer", "description": "Max output tokens"},
+					"ref_a":      map[string]any{"type": "string", "description": "Default @prev"},
+					"ref_b":      map[string]any{"type": "string", "description": "Default @last"},
+					"max_tokens": map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "pulse_run",
-			"description": "Run a YAML API test collection (.pulse.yaml). Returns 1 line on PASS and details only on FAIL.",
+			"description": "Run a .pulse.yaml test collection (1 line on PASS, diffs on FAIL).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"file":      map[string]any{"type": "string", "description": "Path to .pulse.yaml collection"},
-					"env":       map[string]any{"type": "string", "description": "Environment name"},
-					"only":      map[string]any{"type": "string", "description": "Run only this step name"},
-					"fail_fast": map[string]any{"type": "boolean", "description": "Stop on first failure"},
-					"verbose":   map[string]any{"type": "boolean", "description": "List passing steps too"},
-				},
-			},
-		},
-		{
-			"name":        "pulse_history",
-			"description": "List recent cached HTTP responses with ref handles.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"limit": map[string]any{"type": "integer", "description": "Max entries (default 10)"},
+					"file":      map[string]any{"type": "string", "description": "Collection path in cwd"},
+					"env":       map[string]any{"type": "string"},
+					"only":      map[string]any{"type": "string"},
+					"fail_fast": map[string]any{"type": "boolean"},
+					"verbose":   map[string]any{"type": "boolean"},
 				},
 			},
 		},
 		{
 			"name":        "pulse_spec",
-			"description": "Read an OpenAPI/Swagger JSON or YAML spec (file or URL) as an ultra-compact endpoint & schema map.",
+			"description": "Read OpenAPI/Swagger file or URL as compact endpoint & schema map.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"source"},
 				"properties": map[string]any{
-					"source":     map[string]any{"type": "string", "description": "Local path or URL to OpenAPI/Swagger spec"},
-					"grep":       map[string]any{"type": "string", "description": "Filter endpoints by keyword"},
-					"endpoint":   map[string]any{"type": "string", "description": "Exact endpoint filter (e.g. 'POST /users')"},
-					"max_tokens": map[string]any{"type": "integer", "description": "Max output tokens (default 600)"},
-				},
-			},
-		},
-		{
-			"name":        "pulse_load",
-			"description": "Run a lightweight concurrent HTTP load test and return a 1-line p50/p95/p99/RPS report.",
-			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"url"},
-				"properties": map[string]any{
-					"url":         map[string]any{"type": "string", "description": "Target URL"},
-					"method":      map[string]any{"type": "string", "description": "HTTP method (default GET)"},
-					"requests":    map[string]any{"type": "integer", "description": "Total requests (default 50, max 10000)"},
-					"concurrency": map[string]any{"type": "integer", "description": "Parallel workers (default 5, max 100)"},
+					"source":     map[string]any{"type": "string", "description": "File path or URL"},
+					"grep":       map[string]any{"type": "string"},
+					"endpoint":   map[string]any{"type": "string"},
+					"max_tokens": map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "pulse_batch",
-			"description": "Execute multiple HTTP requests in parallel in a single tool call and return 1 compact line per URL.",
+			"description": "Run multiple HTTP requests in parallel (1 compact line per URL).",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"requests"},
 				"properties": map[string]any{
+					"headers": map[string]any{"type": "object", "description": "Shared headers"},
 					"requests": map[string]any{
-						"type":        "array",
-						"description": "List of {method, url} objects",
+						"type": "array",
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"method": map[string]any{"type": "string"},
-								"url":    map[string]any{"type": "string"},
+								"method":  map[string]any{"type": "string"},
+								"url":     map[string]any{"type": "string"},
+								"headers": map[string]any{"type": "object"},
 							},
 						},
 					},
@@ -841,6 +930,35 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 	}
+	if allTools {
+		tools = append(tools,
+			map[string]any{
+				"name":        "pulse_history",
+				"description": "List recent cached HTTP responses with ref handles.",
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"limit": map[string]any{"type": "integer"},
+					},
+				},
+			},
+			map[string]any{
+				"name":        "pulse_load",
+				"description": "Concurrent HTTP load test returning 1-line p50/p95/p99/RPS.",
+				"inputSchema": map[string]any{
+					"type":     "object",
+					"required": []string{"url"},
+					"properties": map[string]any{
+						"url":         map[string]any{"type": "string"},
+						"method":      map[string]any{"type": "string"},
+						"requests":    map[string]any{"type": "integer"},
+						"concurrency": map[string]any{"type": "integer"},
+					},
+				},
+			},
+		)
+	}
+	return tools
 }
 
 var blockedMCPPathSegments = map[string]bool{

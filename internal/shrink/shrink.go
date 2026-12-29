@@ -85,7 +85,7 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 				res.ErrorHint = "pick error: " + err.Error()
 				return res, nil
 			}
-			res.Picked = FormatPickedCompact(val)
+			res.Picked = FormatPickedCompactOrdered(val, ExtractProjectColumns(opts.Pick))
 			return res, nil
 		}
 		sum, err := SummarizeJSONStream(br)
@@ -107,6 +107,14 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		}
 		return res, nil
 
+	default:
+		if opts.Pick != "" {
+			res.ErrorHint = fmt.Sprintf("pick error: --pick is only supported for JSON responses (got %s); use --grep or --dom", kind)
+			return res, nil
+		}
+	}
+
+	switch kind {
 	case "html":
 		maxChars := 3000
 		if opts.MaxTokens > 0 {
@@ -165,7 +173,7 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 }
 
 func detectKind(contentType string, peek []byte) string {
-	trimmed := bytes.TrimSpace(peek)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(peek, []byte{0xEF, 0xBB, 0xBF}))
 	switch {
 	case strings.Contains(contentType, "text/event-stream"):
 		return "sse"
@@ -175,6 +183,9 @@ func detectKind(contentType string, peek []byte) string {
 		strings.Contains(contentType, "json-lines"):
 		return "ndjson"
 	case strings.Contains(contentType, "json"):
+		if looksLikeNDJSON(trimmed) {
+			return "ndjson"
+		}
 		return "json"
 	case strings.Contains(contentType, "html"), strings.Contains(contentType, "xhtml"):
 		return "html"
@@ -195,6 +206,9 @@ func detectKind(contentType string, peek []byte) string {
 	if isLikelyBinary(peek) {
 		return "binary"
 	}
+	if looksLikeNDJSON(trimmed) {
+		return "ndjson"
+	}
 	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
 		return "json"
 	}
@@ -212,6 +226,22 @@ func detectKind(contentType string, peek []byte) string {
 		return "csv"
 	}
 	return "text"
+}
+
+func looksLikeNDJSON(trimmed []byte) bool {
+	if len(trimmed) < 5 || trimmed[0] != '{' {
+		return false
+	}
+	nl := bytes.IndexByte(trimmed, '\n')
+	if nl <= 0 || nl >= len(trimmed)-1 {
+		return false
+	}
+	line1 := bytes.TrimSpace(trimmed[:nl])
+	rest := bytes.TrimSpace(trimmed[nl+1:])
+	if len(line1) < 2 || line1[len(line1)-1] != '}' || len(rest) == 0 || rest[0] != '{' {
+		return false
+	}
+	return json.Valid(line1)
 }
 
 func isLikelyBinary(b []byte) bool {
@@ -327,6 +357,10 @@ func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
 						if tailStart < 0 {
 							tailStart = 0
 						}
+						// Align tailStart to a valid UTF-8 rune boundary so multi-byte chars aren't split.
+						for tailStart < len(combined) && (combined[tailStart]&0xC0) == 0x80 {
+							tailStart++
+						}
 						carry = append([]byte(nil), combined[tailStart:]...)
 					} else {
 						carry = combined
@@ -373,14 +407,29 @@ func formatGrepSnippet(line string, matchIdx, patLen int) string {
 	return snippet
 }
 
+// EstimateRawTokens returns the single canonical estimate of raw curl -i tokens for a response
+// (shared across CLI, MCP, and TUI to prevent metric drift).
+func EstimateRawTokens(bodySize int64, headers map[string][]string) int64 {
+	hdrBytes := int64(32) // status line
+	for k, vals := range headers {
+		for _, v := range vals {
+			hdrBytes += int64(len(k) + len(v) + 4)
+		}
+	}
+	return int64(float64(bodySize+hdrBytes) / 3.8)
+}
+
 // FormatPickedCompact renders flat arrays of homogeneous objects as a token-efficient
-// pipe-delimited table (saving 45-60% tokens over repeated JSON keys/quotes) while
-// falling back to compact JSON for scalars, single objects, values with '|'/long cells,
-// or deeply nested structures so picked data is never silently truncated or mangled.
+// pipe-delimited table (saving 45-60% tokens over repeated JSON keys/quotes).
 func FormatPickedCompact(val any) string {
+	return FormatPickedCompactOrdered(val, nil)
+}
+
+// FormatPickedCompactOrdered formats a picked value, preserving colOrder if provided.
+func FormatPickedCompactOrdered(val any, colOrder []string) string {
 	arr, ok := val.([]any)
 	if ok && len(arr) >= 2 {
-		if tbl, ok := tryFormatTable(arr); ok {
+		if tbl, ok := tryFormatTable(arr, colOrder); ok {
 			return tbl
 		}
 	}
@@ -391,7 +440,7 @@ func FormatPickedCompact(val any) string {
 	return string(b)
 }
 
-func tryFormatTable(arr []any) (string, bool) {
+func tryFormatTable(arr []any, colOrder []string) (string, bool) {
 	colSet := make(map[string]bool)
 	for _, elem := range arr {
 		m, ok := elem.(map[string]any)
@@ -415,17 +464,28 @@ func tryFormatTable(arr []any) (string, bool) {
 		return "", false
 	}
 	cols := make([]string, 0, len(colSet))
-	for k := range colSet {
-		cols = append(cols, k)
+	added := make(map[string]bool, len(colSet))
+	// Preserve caller's explicit `{a,b,c}` projection order first.
+	for _, c := range colOrder {
+		if colSet[c] && !added[c] {
+			cols = append(cols, c)
+			added[c] = true
+		}
 	}
-	// Sort columns deterministically (putting "id" first if present for readability).
-	for i := 0; i < len(cols); i++ {
-		for j := i + 1; j < len(cols); j++ {
-			if (cols[j] == "id" && cols[i] != "id") || (cols[i] != "id" && cols[j] != "id" && cols[j] < cols[i]) {
-				cols[i], cols[j] = cols[j], cols[i]
+	var rest []string
+	for k := range colSet {
+		if !added[k] {
+			rest = append(rest, k)
+		}
+	}
+	for i := 0; i < len(rest); i++ {
+		for j := i + 1; j < len(rest); j++ {
+			if (rest[j] == "id" && rest[i] != "id") || (rest[i] != "id" && rest[j] != "id" && rest[j] < rest[i]) {
+				rest[i], rest[j] = rest[j], rest[i]
 			}
 		}
 	}
+	cols = append(cols, rest...)
 
 	var b strings.Builder
 	b.WriteString(strings.Join(cols, " | "))

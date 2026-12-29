@@ -151,4 +151,48 @@ func TestAuditSecurityRegressions(t *testing.T) {
 			t.Fatalf("expected %s to NOT be flagged as sensitive secret", benign)
 		}
 	}
+	// 7. Sensitive _ID exceptions are still flagged.
+	for _, sens := range []string{"SESSION_ID", "AWS_ACCESS_KEY_ID", "APP_SESSION_ID"} {
+		if !IsSensitiveKey(sens) {
+			t.Fatalf("expected %s to be flagged as sensitive", sens)
+		}
+	}
+	// 8. RedactURL with template placeholders still masks real userinfo/query secrets.
+	tpl := r.RedactURL("https://user:realpass123@{{host}}/v1?api_key=realsecret999&token={{API_TOKEN}}")
+	if strings.Contains(tpl, "realpass123") || strings.Contains(tpl, "realsecret999") {
+		t.Fatalf("template URL secrets leaked: %s", tpl)
+	}
+	if !strings.Contains(tpl, "{{host}}") || !strings.Contains(tpl, "{{API_TOKEN}}") {
+		t.Fatalf("template placeholders corrupted: %s", tpl)
+	}
+	// 9. RedactingWriter redacts multi-chunk PEM key and pattern token even when entries > 0.
+	r3 := NewRedactor()
+	r3.Register("SHORT", "mysec123")
+	var dst3 bytes.Buffer
+	rw3 := r3.NewRedactingWriter(&dst3)
+	pemBody := "-----BEGIN RSA PRIVATE KEY-----\n" + strings.Repeat("ABCDEFGH12345678\n", 100) + "-----END RSA PRIVATE KEY-----"
+	ghTok := "ghp_1234567890abcdefghijklmnopqrstuv"
+	full := strings.Repeat("x", 200) + `"` + ghTok + `"` + strings.Repeat("y", 200) + pemBody + " tail"
+	for i := 0; i < len(full); i += 170 {
+		end := i + 170
+		if end > len(full) {
+			end = len(full)
+		}
+		if _, err := rw3.Write([]byte(full[i:end])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rw3.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out3 := dst3.String()
+	if strings.Contains(out3, ghTok) || strings.Contains(out3, "BEGIN RSA PRIVATE KEY") {
+		t.Fatalf("chunked pattern or PEM leaked: len=%d", len(out3))
+	}
+	// 10. Basic Auth with empty password (Stripe style) registers username.
+	r4 := NewRedactor()
+	r4.RegisterHeaderSecrets("Authorization", "Basic c2tfbGl2ZV9zdHJpcGVrZXkxMjM6") // sk_live_stripekey123:
+	if strings.Contains(r4.RedactString("echo sk_live_stripekey123"), "sk_live_stripekey123") {
+		t.Fatalf("basic auth username-only secret leaked")
+	}
 }

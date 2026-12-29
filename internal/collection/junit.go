@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/lux0ra/pulse/internal/security"
@@ -69,19 +70,34 @@ func FormatJUnit(reports []*RunReport) ([]byte, error) {
 			}
 			if !step.Passed {
 				var lines []string
+				failType := "assertion"
+				if step.Method != "" || step.URL != "" {
+					metaLine := fmt.Sprintf("%s %s", security.StripANSI(step.Method), security.StripANSI(step.URL))
+					if step.StatusCode > 0 {
+						metaLine += fmt.Sprintf(" (status=%d", step.StatusCode)
+						if step.Ref != "" {
+							metaLine += " ref=" + security.StripANSI(step.Ref)
+						}
+						metaLine += ")"
+					}
+					lines = append(lines, metaLine)
+				}
 				if step.Error != "" {
+					failType = "error"
 					lines = append(lines, security.StripANSI(step.Error))
 				}
 				for _, f := range step.Failures {
 					lines = append(lines, security.StripANSI(f.String()))
 				}
 				msg := "assertion failed"
-				if len(lines) > 0 {
-					msg = lines[0]
+				if step.Error != "" {
+					msg = security.StripANSI(step.Error)
+				} else if len(step.Failures) > 0 {
+					msg = security.StripANSI(step.Failures[0].String())
 				}
 				tc.Failure = &junitFailure{
 					Message: msg,
-					Type:    "assertion",
+					Type:    failType,
 					Body:    strings.Join(lines, "\n"),
 				}
 			}
@@ -100,11 +116,16 @@ func FormatJUnit(reports []*RunReport) ([]byte, error) {
 	return out, nil
 }
 
-// WriteJUnit writes JUnit XML for one or more RunReports to path.
+// WriteJUnit writes JUnit XML for one or more RunReports to path, creating parent directories if needed.
 func WriteJUnit(path string, reports []*RunReport) error {
 	data, err := FormatJUnit(reports)
 	if err != nil {
 		return err
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	return os.WriteFile(path, data, 0o644)
 }

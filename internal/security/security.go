@@ -184,11 +184,20 @@ func (r *Redactor) RegisterHeaderSecrets(headerName, headerVal string) {
 			tok := strings.Join(parts[1:], " ")
 			r.Register(tag, tok)
 			if strings.EqualFold(parts[0], "basic") {
-				if dec, err := base64.StdEncoding.DecodeString(parts[1]); err == nil {
+				dec, err := base64.StdEncoding.DecodeString(parts[1])
+				if err != nil {
+					dec, err = base64.RawStdEncoding.DecodeString(parts[1])
+				}
+				if err == nil {
 					decStr := string(dec)
 					r.Register(tag, decStr)
-					if _, pass, ok := strings.Cut(decStr, ":"); ok {
-						r.Register(tag, pass)
+					if user, pass, ok := strings.Cut(decStr, ":"); ok {
+						if pass != "" {
+							r.Register(tag, pass)
+						} else if len(user) >= 6 {
+							// Stripe/GitHub API-key style Basic Auth (`sk_live_xxx:`) has secret in username.
+							r.Register(tag, user)
+						}
 					}
 				}
 			}
@@ -392,15 +401,69 @@ func (r *Redactor) redactLinkHeader(val string) string {
 }
 
 // RedactURL masks userinfo, sensitive query/fragment parameters, and registered secret values in a URL.
+// Preserves `{{var}}` template placeholders so template URLs with real credentials are still redacted safely.
 func (r *Redactor) RedactURL(rawURL string) string {
+	var placeholders []string
+	work := rawURL
+	if strings.Contains(work, "{{") {
+		work, placeholders = protectTemplateVars(work)
+	}
+	res := r.redactParsedURL(work, placeholders)
+	if len(placeholders) > 0 {
+		res = restoreTemplateVars(res, placeholders)
+	}
+	return res
+}
+
+func protectTemplateVars(s string) (string, []string) {
+	var b strings.Builder
+	var placeholders []string
+	i := 0
+	for i < len(s) {
+		start := strings.Index(s[i:], "{{")
+		if start < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		start += i
+		end := strings.Index(s[start+2:], "}}")
+		if end < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		end += start + 2 + 2
+		b.WriteString(s[i:start])
+		token := "__PULSETPL" + strconv.Itoa(len(placeholders)) + "__"
+		placeholders = append(placeholders, s[start:end])
+		b.WriteString(token)
+		i = end
+	}
+	return b.String(), placeholders
+}
+
+func restoreTemplateVars(s string, placeholders []string) string {
+	for idx, orig := range placeholders {
+		token := "__PULSETPL" + strconv.Itoa(idx) + "__"
+		s = strings.ReplaceAll(s, token, orig)
+	}
+	return s
+}
+
+func isTemplatePlaceholder(v string) bool {
+	return strings.HasPrefix(v, "__PULSETPL") && strings.HasSuffix(v, "__")
+}
+
+func (r *Redactor) redactParsedURL(rawURL string, _ []string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return scrubUnparsedURL(r.RedactString(rawURL))
 	}
 	if u.User != nil {
 		if pass, hasPass := u.User.Password(); hasPass && pass != "" {
-			u.User = url.UserPassword(u.User.Username(), "REDACTED")
-		} else {
+			if !isTemplatePlaceholder(pass) {
+				u.User = url.UserPassword(u.User.Username(), "REDACTED")
+			}
+		} else if !isTemplatePlaceholder(u.User.Username()) {
 			// Empty password (e.g. https://sk_live_xxx:@api.stripe.com) or bare token userinfo:
 			// mask username itself so API key isn't leaked!
 			u.User = url.User("REDACTED")
@@ -410,9 +473,13 @@ func (r *Redactor) RedactURL(rawURL string) string {
 		q := u.Query()
 		changed := false
 		for k, vals := range q {
-			if isSensitiveQueryParam(k) {
-				q.Set(k, "REDACTED")
-				changed = true
+			if IsSensitiveQueryParam(k) {
+				for i, v := range vals {
+					if !isTemplatePlaceholder(v) {
+						vals[i] = "REDACTED"
+						changed = true
+					}
+				}
 				continue
 			}
 			for i, v := range vals {
@@ -431,9 +498,13 @@ func (r *Redactor) RedactURL(rawURL string) string {
 		if fq, err := url.ParseQuery(u.Fragment); err == nil {
 			changed := false
 			for k, vals := range fq {
-				if isSensitiveQueryParam(k) {
-					fq.Set(k, "REDACTED")
-					changed = true
+				if IsSensitiveQueryParam(k) {
+					for i, v := range vals {
+						if !isTemplatePlaceholder(v) {
+							vals[i] = "REDACTED"
+							changed = true
+						}
+					}
 					continue
 				}
 				for i, v := range vals {
@@ -450,6 +521,11 @@ func (r *Redactor) RedactURL(rawURL string) string {
 		}
 	}
 	return r.RedactString(u.String())
+}
+
+// IsSensitiveQueryParam reports whether a URL query/fragment parameter name likely holds a secret.
+func IsSensitiveQueryParam(name string) bool {
+	return isSensitiveQueryParam(name)
 }
 
 func scrubUnparsedURL(s string) string {
@@ -499,20 +575,81 @@ func (r *Redactor) NewRedactingWriter(dst io.Writer) *RedactingWriter {
 	}
 }
 
+func isTokenChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
 func (rw *RedactingWriter) Write(p []byte) (int, error) {
 	if rw.redactor == nil {
 		return rw.dst.Write(p)
 	}
 	entries, maxLen, _ := rw.redactor.snapshot()
-	if len(entries) == 0 || maxLen == 0 {
-		const patternLookahead = 96
-		rw.scratch = append(rw.scratch[:0], rw.tail...)
-		rw.scratch = append(rw.scratch, p...)
-		if len(rw.scratch) <= patternLookahead {
-			rw.tail = append(rw.tail[:0], rw.scratch...)
-			return len(p), nil
+
+	rw.scratch = append(rw.scratch[:0], rw.tail...)
+	rw.scratch = append(rw.scratch, p...)
+
+	const (
+		minPatternLookahead = 128
+		pemMaxLookahead     = 4096
+	)
+	lookahead := minPatternLookahead
+	if maxLen > lookahead {
+		lookahead = maxLen
+	}
+	// If a PEM header is present whose closing `-----END ...-----` has not yet finished before cut,
+	// hold back from its start (up to 4KB) so multi-chunk PEM keys cannot leak across chunk boundaries.
+	if beginIdx := bytes.LastIndex(rw.scratch, []byte("-----BEGIN ")); beginIdx >= 0 {
+		cutCandidate := len(rw.scratch) - lookahead
+		endComplete := false
+		if cutCandidate > beginIdx {
+			sub := rw.scratch[beginIdx:cutCandidate]
+			if endRel := bytes.Index(sub, []byte("-----END ")); endRel >= 0 {
+				if bytes.Contains(sub[endRel+9:], []byte("-----")) {
+					endComplete = true
+				}
+			}
 		}
-		cut := len(rw.scratch) - patternLookahead
+		if !endComplete {
+			need := len(rw.scratch) - beginIdx
+			if need <= pemMaxLookahead && need > lookahead {
+				lookahead = need
+			}
+		}
+	}
+
+	if len(rw.scratch) <= lookahead {
+		rw.tail = append(rw.tail[:0], rw.scratch...)
+		return len(p), nil
+	}
+
+	cut := len(rw.scratch) - lookahead
+	// Back up cut to a non-token-char boundary (up to 128 bytes) so pattern-matched secrets
+	// like ghp_.../sk-.../AIza... are never split across chunk boundaries.
+	if cut > 0 && cut < len(rw.scratch) && isTokenChar(rw.scratch[cut-1]) && isTokenChar(rw.scratch[cut]) {
+		minCut := cut - 128
+		if minCut < 0 {
+			minCut = 0
+		}
+		for cut > minCut && isTokenChar(rw.scratch[cut-1]) {
+			cut--
+		}
+	}
+	if cut <= 0 {
+		rw.tail = append(rw.tail[:0], rw.scratch...)
+		return len(p), nil
+	}
+
+	// Fast path: if no registered secret occurs anywhere in rw.scratch, skip byte-by-byte scanning.
+	anyHit := false
+	if len(entries) > 0 {
+		for _, e := range entries {
+			if bytes.Contains(rw.scratch, e.valB) {
+				anyHit = true
+				break
+			}
+		}
+	}
+	if !anyHit {
 		flush := RedactPatternsBytes(rw.scratch[:cut])
 		if len(flush) > 0 {
 			if _, err := rw.dst.Write(flush); err != nil {
@@ -523,22 +660,12 @@ func (rw *RedactingWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	rw.scratch = append(rw.scratch[:0], rw.tail...)
-	rw.scratch = append(rw.scratch, p...)
-
-	// Only process indices where full maxLen lookahead is available, so prefix-overlapping
-	// secrets spanning chunk boundaries can never leak suffixes or get partially mangled.
-	if len(rw.scratch) < maxLen {
-		rw.tail = append(rw.tail[:0], rw.scratch...)
-		return len(p), nil
-	}
-
 	rw.outBuf = rw.outBuf[:0]
 	i := 0
-	for len(rw.scratch)-i >= maxLen {
+	for i < cut {
 		matched := false
 		for _, e := range entries {
-			if bytes.Equal(rw.scratch[i:i+len(e.valB)], e.valB) {
+			if len(rw.scratch)-i >= len(e.valB) && bytes.Equal(rw.scratch[i:i+len(e.valB)], e.valB) {
 				rw.outBuf = append(rw.outBuf, e.replB...)
 				i += len(e.valB)
 				matched = true
@@ -574,11 +701,21 @@ func (rw *RedactingWriter) Close() error {
 	return err
 }
 
+// sensitiveIDSuffixes are specific _ID env var suffixes that actually hold secrets/credentials.
+var sensitiveIDSuffixes = []string{
+	"SESSION_ID", "ACCESS_KEY_ID", "SECRET_KEY_ID", "AUTH_ID", "COOKIE_ID",
+}
+
 // IsSensitiveKey returns true if a variable name looks like it holds a secret.
 func IsSensitiveKey(name string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(name))
 	if upper == "" || nonSecretExactKeys[upper] {
 		return false
+	}
+	for _, s := range sensitiveIDSuffixes {
+		if upper == s || strings.HasSuffix(upper, "_"+s) {
+			return true
+		}
 	}
 	for _, suf := range nonSecretKeySuffixes {
 		if strings.HasSuffix(upper, suf) {

@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	maxSampleArrayItems = 2
-	maxSampleDepth      = 5
-	maxSchemaDepth      = 6
-	maxSchemaUniqueKeys = 64
-	maxStringPreview    = 100
-	maxObjectSampleKeys = 16
+	maxSampleArrayItems       = 2
+	maxScalarSampleArrayItems = 6
+	maxSampleDepth            = 5
+	maxSchemaDepth            = 6
+	maxSchemaUniqueKeys       = 64
+	maxStringPreview          = 100
+	maxObjectSampleKeys       = 16
 )
 
 // JSONSummary is the compact structural summary computed in a single streaming pass.
@@ -111,21 +112,26 @@ func (n *schemaNode) format(depth int) string {
 	var parts []string
 	// Deterministic kind order: object, array, primitives, null.
 	if n.kinds["object"] {
-		var fs []string
-		limit := len(n.fieldOrd)
-		truncatedFields := n.extraKeys
-		if limit > 24 {
-			truncatedFields += limit - 24
-			limit = 24
+		totalKeys := len(n.fieldOrd) + n.extraKeys
+		if mapFmt, ok := n.tryFormatDynamicMap(depth, totalKeys); ok {
+			parts = append(parts, mapFmt)
+		} else {
+			var fs []string
+			limit := len(n.fieldOrd)
+			truncatedFields := n.extraKeys
+			if limit > 24 {
+				truncatedFields += limit - 24
+				limit = 24
+			}
+			for i := 0; i < limit; i++ {
+				k := n.fieldOrd[i]
+				fs = append(fs, k+":"+n.fields[k].format(depth+1))
+			}
+			if truncatedFields > 0 {
+				fs = append(fs, fmt.Sprintf("+%d_keys", truncatedFields))
+			}
+			parts = append(parts, "{"+strings.Join(fs, ", ")+"}")
 		}
-		for i := 0; i < limit; i++ {
-			k := n.fieldOrd[i]
-			fs = append(fs, k+":"+n.fields[k].format(depth+1))
-		}
-		if truncatedFields > 0 {
-			fs = append(fs, fmt.Sprintf("+%d_keys", truncatedFields))
-		}
-		parts = append(parts, "{"+strings.Join(fs, ", ")+"}")
 	}
 	if n.kinds["array"] {
 		countStr := ""
@@ -160,10 +166,51 @@ func (n *schemaNode) format(depth int) string {
 	return strings.Join(parts, "|")
 }
 
+// tryFormatDynamicMap collapses homogeneous dynamic key-value dictionaries (e.g. Firebase maps,
+// OpenAPI paths, K8s annotations, i18n tables) into `map[N]V` to save 70-90% tokens.
+func (n *schemaNode) tryFormatDynamicMap(depth, totalKeys int) (string, bool) {
+	if totalKeys < 6 || len(n.fieldOrd) < 6 {
+		return "", false
+	}
+	counts := make(map[string]int, 8)
+	topFmt := ""
+	topCount := 0
+	topIsComplex := false
+	for _, k := range n.fieldOrd {
+		child := n.fields[k]
+		f := child.format(depth + 1)
+		counts[f]++
+		if counts[f] > topCount {
+			topCount = counts[f]
+			topFmt = f
+			topIsComplex = child.kinds["object"] || child.kinds["array"]
+		}
+	}
+	ratio := float64(topCount) / float64(len(n.fieldOrd))
+	// Collapse when >=6 keys hold homogeneous objects/arrays (>=80%), OR >=12 keys share any identical type (>=85%).
+	if (topIsComplex && ratio >= 0.80) || (totalKeys >= 12 && ratio >= 0.85) {
+		return fmt.Sprintf("map[%d]%s", totalKeys, topFmt), true
+	}
+	return "", false
+}
+
+// stripUTF8BOM wraps r to skip a leading UTF-8 BOM (\xEF\xBB\xBF) if present.
+func stripUTF8BOM(r io.Reader) io.Reader {
+	var bom [3]byte
+	n, err := io.ReadFull(r, bom[:])
+	if n == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
+		return r
+	}
+	if n == 0 && err != nil {
+		return bytes.NewReader(nil)
+	}
+	return io.MultiReader(bytes.NewReader(bom[:n]), r)
+}
+
 // SummarizeJSONStream parses JSON token-by-token in O(depth + unique keys) RAM,
 // handling arbitrarily large payloads without loading them into memory.
 func SummarizeJSONStream(r io.Reader) (*JSONSummary, error) {
-	dec := json.NewDecoder(r)
+	dec := json.NewDecoder(stripUTF8BOM(r))
 	dec.UseNumber()
 
 	rootSchema := newSchemaNode()
@@ -259,13 +306,21 @@ func parseStreamToken(dec *json.Decoder, tok json.Token, schema *schemaNode, dep
 			}
 			count := 0
 			for dec.More() {
-				wantCapture := arr != nil && len(arr.items) < maxSampleArrayItems
+				// Allow up to maxScalarSampleArrayItems (6) when all captured items so far are short scalars
+				// (e.g. tags/scopes/roles ["read","write","admin","billing"]), avoiding unnecessary 2nd turns!
+				limit := maxSampleArrayItems
+				if arr != nil && allShortScalars(arr.items) {
+					limit = maxScalarSampleArrayItems
+				}
+				wantCapture := arr != nil && len(arr.items) < limit
 				val, _, _, err := parseStreamValue(dec, elemSchema, depth+1, wantCapture, errHints, "")
 				if err != nil {
 					return nil, "array", count, err
 				}
 				if wantCapture {
-					arr.items = append(arr.items, val)
+					if len(arr.items) < maxSampleArrayItems || isShortScalar(val) {
+						arr.items = append(arr.items, val)
+					}
 				}
 				count++
 			}
@@ -324,6 +379,35 @@ func parseStreamToken(dec *json.Decoder, tok json.Token, schema *schemaNode, dep
 	return nil, "any", 0, nil
 }
 
+func isShortScalar(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return len(x) <= 24 && !strings.HasPrefix(x, "<")
+	case json.Number, bool, nil:
+		return true
+	default:
+		return false
+	}
+}
+
+func allShortScalars(items []any) bool {
+	totalLen := 0
+	for _, it := range items {
+		if !isShortScalar(it) {
+			return false
+		}
+		if s, ok := it.(string); ok {
+			totalLen += len(s) + 4
+		} else {
+			totalLen += 6
+		}
+		if totalLen > 80 {
+			return false
+		}
+	}
+	return true
+}
+
 func isNonEmptyErrorVal(v any) bool {
 	if v == nil {
 		return false
@@ -331,8 +415,18 @@ func isNonEmptyErrorVal(v any) bool {
 	switch x := v.(type) {
 	case bool:
 		return x
+	case json.Number:
+		if f, err := x.Float64(); err == nil && f == 0 {
+			return false
+		}
+		return true
 	case string:
-		return strings.TrimSpace(x) != ""
+		ls := strings.ToLower(strings.TrimSpace(x))
+		switch ls {
+		case "", "ok", "none", "null", "false", "0", "no error", "success":
+			return false
+		}
+		return true
 	case *sampleArr:
 		return x != nil && x.total > 0
 	case *sampleObj:
@@ -430,19 +524,37 @@ func looksLikeJWT(s string) bool {
 }
 
 func looksLikeBase64(s string) bool {
-	// Sample first 256 bytes for base64 alphabet without spaces.
+	// Reject obvious URL paths (/api/v1/orgs/...) or hex-only hashes that aren't base64 blobs.
+	if strings.HasPrefix(s, "/") || strings.Contains(s, "://") {
+		return false
+	}
 	n := len(s)
 	if n > 256 {
 		n = 256
 	}
+	hasUpper, hasLower, hasDigit := false, false, false
+	slashes := 0
 	for i := 0; i < n; i++ {
 		c := s[i]
-		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
-		if !ok {
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '/':
+			slashes++
+		case c == '+' || c == '=' || c == '-' || c == '_':
+		default:
 			return false
 		}
 	}
-	return true
+	// Real base64 of length >160 almost always mixes upper+lower+digits and isn't purely lowercase path segments.
+	if slashes >= 4 && !hasUpper {
+		return false
+	}
+	return (hasUpper && hasLower) || (hasUpper && hasDigit) || (hasLower && hasDigit && strings.HasSuffix(s, "="))
 }
 
 func formatCompactValue(v any, depth int) string {
@@ -531,6 +643,7 @@ func Pick(r io.Reader, expr string) (any, error) {
 	if len(raw) > 16*1024*1024 {
 		return nil, fmt.Errorf("body exceeds 16MB pick limit; use --grep for huge streams")
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var root any
@@ -583,12 +696,12 @@ func parsePath(expr string) ([]pathSeg, error) {
 			}
 		}
 		if expr[i] == '{' {
-			closeIdx := strings.IndexByte(expr[i:], '}')
+			closeIdx := findMatchingBrace(expr, i)
 			if closeIdx < 0 {
 				return nil, fmt.Errorf("unclosed projection '{' in %q", expr)
 			}
-			inner := expr[i+1 : i+closeIdx]
-			rawFields := strings.Split(inner, ",")
+			inner := expr[i+1 : closeIdx]
+			rawFields := splitFilterParts(inner)
 			var fields []string
 			for _, f := range rawFields {
 				f = strings.TrimSpace(f)
@@ -597,7 +710,7 @@ func parsePath(expr string) ([]pathSeg, error) {
 				}
 			}
 			segs = append(segs, pathSeg{kind: "project", fields: fields})
-			i += closeIdx + 1
+			i = closeIdx + 1
 			continue
 		}
 		if expr[i] == '[' {
@@ -741,11 +854,17 @@ func applySegments(cur any, segs []pathSeg) (any, error) {
 			return sliced, nil
 		}
 		out := make([]any, 0, len(sliced))
+		var firstErr error
 		for _, elem := range sliced {
 			v, err := applySegments(elem, rest)
 			if err == nil {
 				out = append(out, v)
+			} else if firstErr == nil {
+				firstErr = err
 			}
+		}
+		if len(sliced) > 0 && len(out) == 0 && firstErr != nil {
+			return nil, firstErr
 		}
 		return out, nil
 
@@ -791,13 +910,27 @@ func applySegments(cur any, segs []pathSeg) (any, error) {
 	case "project":
 		switch v := cur.(type) {
 		case map[string]any:
-			return applySegments(projectObject(v, seg.fields), rest)
+			proj := projectObject(v, seg.fields)
+			if len(seg.fields) > 0 && len(proj) == 0 && len(v) > 0 {
+				return nil, fmt.Errorf("none of projected fields %v found", seg.fields)
+			}
+			return applySegments(proj, rest)
 		case []any:
 			out := make([]any, 0, len(v))
+			anyNonEmpty := false
+			objCount := 0
 			for _, elem := range v {
 				if m, ok := elem.(map[string]any); ok {
-					out = append(out, projectObject(m, seg.fields))
+					objCount++
+					proj := projectObject(m, seg.fields)
+					if len(proj) > 0 {
+						anyNonEmpty = true
+					}
+					out = append(out, proj)
 				}
+			}
+			if objCount > 0 && len(seg.fields) > 0 && !anyNonEmpty {
+				return nil, fmt.Errorf("none of projected fields %v found", seg.fields)
 			}
 			return applySegments(out, rest)
 		default:
@@ -821,6 +954,56 @@ func projectObject(m map[string]any, fields []string) map[string]any {
 		}
 	}
 	return proj
+}
+
+func findMatchingBrace(s string, open int) int {
+	inS, inD, esc := false, false, false
+	depth := 0
+	for i := open; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			esc = false
+			continue
+		}
+		if c == '\\' && (inS || inD) {
+			esc = true
+			continue
+		}
+		if c == '\'' && !inD {
+			inS = !inS
+			continue
+		}
+		if c == '"' && !inS {
+			inD = !inD
+			continue
+		}
+		if !inS && !inD {
+			if c == '{' {
+				depth++
+			} else if c == '}' {
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// ExtractProjectColumns returns the explicit field list from the final `{a,b,c}` projection
+// in expr, if present, so tables preserve the caller's requested column order.
+func ExtractProjectColumns(expr string) []string {
+	expr = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(expr), "$"))
+	segs, err := parsePath(expr)
+	if err != nil || len(segs) == 0 {
+		return nil
+	}
+	last := segs[len(segs)-1]
+	if last.kind == "project" && len(last.fields) > 0 {
+		return last.fields
+	}
+	return nil
 }
 
 func findMatchingBracket(s string, open int) int {
@@ -870,13 +1053,16 @@ func parseFilterBracket(inner string) ([]filterCond, bool, error) {
 		if p == "" {
 			continue
 		}
+		// Pick the LEFT-MOST operator outside quotes (preferring 2-char ops at the same index)
+		// so values containing operators like `[url=https://x?a=1&b>=2]` parse cleanly.
 		foundOp := ""
 		opIdx := -1
 		for _, op := range ops {
 			if idx := findOpOutsideQuotes(p, op); idx >= 0 {
-				foundOp = op
-				opIdx = idx
-				break
+				if opIdx < 0 || idx < opIdx || (idx == opIdx && len(op) > len(foundOp)) {
+					foundOp = op
+					opIdx = idx
+				}
 			}
 		}
 		if foundOp == "" || opIdx == 0 {
@@ -973,9 +1159,20 @@ func matchFilterValue(val any, op, want string) bool {
 	gotStr := scalarString(val)
 	switch op {
 	case "=", "==":
-		return gotStr == want
+		if gotStr == want {
+			return true
+		}
+		// Numeric equivalence: 100 == 100.0 == 1e2
+		if isJSONNumber(val) {
+			if gf, gOk := toFloat64(val); gOk {
+				if wf, wErr := strconv.ParseFloat(want, 64); wErr == nil {
+					return gf == wf
+				}
+			}
+		}
+		return false
 	case "!=":
-		return gotStr != want
+		return !matchFilterValue(val, "==", want)
 	case "~=":
 		return strings.Contains(strings.ToLower(gotStr), strings.ToLower(want))
 	case ">", ">=", "<", "<=":
@@ -996,6 +1193,15 @@ func matchFilterValue(val any, op, want string) bool {
 		}
 	}
 	return false
+}
+
+func isJSONNumber(v any) bool {
+	switch v.(type) {
+	case json.Number, float64, int, int64:
+		return true
+	default:
+		return false
+	}
 }
 
 func scalarString(v any) string {
