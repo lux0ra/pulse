@@ -53,13 +53,13 @@
 When your AI agent runs `curl`, a single API response, error page, or HTML page can dump **10,000–50,000 tokens** of garbage into the chat — burning your context window and money.
 
 **Pulse fixes that automatically:**
-- **Turns huge JSON into a clean summary** — collapses 100 repeated objects, base64 images, JWTs, and giant stack traces into ~100–250 tokens without losing important fields.
-- **Saves the full response locally** — if your agent needs one exact field later, it reads it offline in 0 ms (`pulse inspect @last`) without hitting the API again.
-- **Reads or scrapes HTML cleanly** — turns messy web pages into clean Markdown, or gives a tiny **`--dom` tree** (`#id`, `.class`, `href`, `data-*`) for writing scrapers in **58× fewer tokens** than `curl -s`.
-- **Works as an MCP server out of the box** — 1-command setup for **Antigravity**, **Codex**, **Claude Code**, **Cursor**, **VS Code (Copilot)**, **Windsurf**, and **OpenCode** (or 1 click in the TUI).
-- **Stops agents from slipping back to `curl`** — `pulse hook install claude` / `cursor` intercepts API `curl` calls and redirects them to `pulse` automatically (while allowing `curl | sh` installers & file downloads).
-- **Has a built-in Postman-like TUI** — just type `pulse` in your terminal for a full mouse + keyboard UI (`Summary | Schema | Headers | Raw | Diff`, `$EDITOR` body editing, collections, token savings counter).
-- **Hides your secrets** — passwords, API keys, and tokens from `.env` are automatically masked so they never leak into AI chat or cache.
+- 🗜️ **Turns huge JSON into a clean summary** — collapses 100 repeated objects, base64 images, JWTs, and giant stack traces into ~100–250 tokens without losing important fields.
+- 💾 **Saves the full response locally** — if your agent needs one exact field later, it reads it offline in 0 ms (`pulse inspect @last`) without hitting the API again.
+- 🌐 **Reads or scrapes HTML cleanly** — turns messy web pages into clean Markdown, or gives a tiny **`--dom` tree** (`#id`, `.class`, `href`, `data-*`) for writing scrapers in **58× fewer tokens** than `curl -s`.
+- 🔌 **Works as an MCP server out of the box** — 1-command setup for **Antigravity**, **Codex**, **Claude Code**, **Cursor**, **VS Code (Copilot)**, **Windsurf**, and **OpenCode** (or 1 click in the TUI).
+- 🪝 **Stops agents from slipping back to `curl`** — `pulse hook install claude` / `cursor` intercepts API `curl` calls and redirects them to `pulse` automatically (while allowing `curl | sh` installers & file downloads).
+- 🖥️ **Has a built-in Postman-like TUI** — just type `pulse` in your terminal for a full mouse + keyboard UI (`Summary | Schema | Headers | Raw | Diff`, `$EDITOR` body editing, collections, token savings counter).
+- 🔒 **Hides your secrets** — passwords, API keys, and tokens from `.env` are automatically masked so they never leak into AI chat or cache.
 
 ---
 
