@@ -201,8 +201,95 @@ func TestTUISaveRequestToCollectionMasksSecrets(t *testing.T) {
 	if strings.Contains(content, "raw_secret_token_999") {
 		t.Fatalf("raw secret leaked into saved pulse.yaml:\n%s", content)
 	}
-	if !strings.Contains(content, "Authorization: '{{AUTHORIZATION}}'") || !strings.Contains(content, "item: coffee") {
+	if !strings.Contains(content, "Authorization: Bearer {{BEARER_TOKEN}}") || !strings.Contains(content, "item: coffee") {
 		t.Fatalf("unexpected saved collection YAML:\n%s", content)
+	}
+
+	// Verify YAML comment preservation & in-place update when editing an existing step.
+	commented := "# Top collection comment\nname: My Suite\nbase_url: https://api.example.com\nrequests:\n  # Keep this comment!\n  - name: get-users\n    method: GET\n    url: '{{base_url}}/users'\n    assert:\n      status: 200\n"
+	if err := os.WriteFile(filepath.Join(dir, "pulse.yaml"), []byte(commented), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.loadCollections()
+	m.colIdx = 0
+	m.stepIdx = 0
+	m.loadSelectedTestIntoSend()
+	if m.urlInput.Value() != "{{base_url}}/users" {
+		t.Fatalf("loadSelectedTestIntoSend mangled template URL: %q", m.urlInput.Value())
+	}
+	m.urlInput.SetValue("{{base_url}}/users?active=true")
+	savedName, _, err := m.saveCurrentRequestToCollection()
+	if err != nil || savedName != "get-users" {
+		t.Fatalf("in-place save failed: name=%q err=%v", savedName, err)
+	}
+	raw2, _ := os.ReadFile(filepath.Join(dir, "pulse.yaml"))
+	s2 := string(raw2)
+	if !strings.Contains(s2, "# Top collection comment") || strings.Count(s2, "name: get-users") != 1 || !strings.Contains(s2, "status: 200") {
+		t.Fatalf("in-place yaml.Node update lost comment/assert or duplicated step:\n%s", s2)
+	}
+}
+
+func TestTUIPickOver64KBAndIdleTickAndHistoryReplay(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a >80 KB JSON response where target item is near the end (>64 KB offset).
+	var b strings.Builder
+	b.WriteString(`{"items":[`)
+	for i := 0; i < 600; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"id":` + string(rune('0'+(i%10))) + `,"pad":"` + strings.Repeat("x", 120) + `"}`)
+	}
+	b.WriteString(`],"tail_marker":"found_past_64kb"}`)
+	ws, err := st.BeginWrite(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = ws.Write([]byte(b.String()))
+	meta, err := ws.Commit(store.EntryMeta{
+		Method:     "POST",
+		URL:        "https://ex.io/big",
+		StatusCode: 200,
+		Status:     "200 OK",
+		ReqHeaders: map[string][]string{"X-Demo": {"1"}},
+		ReqBody:    `{"q":"big"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := newModel("1.5.0-test")
+	m.store = st
+	m.refreshHistory()
+
+	// 1. Offline --pick on >80 KB cached body must succeed (not fail at 64 KB capWriter limit!).
+	msg := m.inspectRefCmd(meta.ID, ".tail_marker")().(inspectDoneMsg)
+	if msg.err != nil || !strings.Contains(msg.pickOut, "found_past_64kb") {
+		t.Fatalf("TUI --pick >64KB failed: err=%v pickOut=%q", msg.err, msg.pickOut)
+	}
+
+	// 2. Idle tick stops once a response is shown (no 3.85 FPS CPU burn).
+	m.hasResp = true
+	m.loading = false
+	_, cmd := m.Update(ambientTickMsg{})
+	if cmd != nil {
+		t.Fatalf("expected ambientTickMsg to stop ticking when idle with response")
+	}
+
+	// 3. History -> Open in Send restores ReqHeaders and ReqBody.
+	m2, _ := m.openHistoryEntryInSend(0)
+	gotM := m2.(model)
+	if !strings.Contains(gotM.hdrInput.Value(), "X-Demo: 1") || gotM.effectiveBody() != `{"q":"big"}` {
+		t.Fatalf("openHistoryEntryInSend lost headers/body: hdr=%q body=%q", gotM.hdrInput.Value(), gotM.effectiveBody())
+	}
+
+	// 4. splitEditorCommand preserves paths with spaces.
+	parts := splitEditorCommand(`"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --wait`)
+	if len(parts) != 2 || parts[0] != "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" || parts[1] != "--wait" {
+		t.Fatalf("splitEditorCommand broke quoted path with spaces: %#v", parts)
 	}
 }
 

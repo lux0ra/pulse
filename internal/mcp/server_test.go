@@ -228,3 +228,135 @@ func TestMCPSandboxBlocksOutsideOutputFileAndHostOSEnvInterpolation(t *testing.T
 		t.Fatalf("expected saved file content, got err=%v body=%q", err, string(b))
 	}
 }
+
+func TestMCPSandboxBlocksFormFileExfilAndPulseRunEscapeAndSlimTools(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	_ = os.WriteFile(filepath.Join(workDir, ".env"), []byte("SECRET_ENV=from_dotenv\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(workDir, "safe.txt"), []byte("hello-upload"), 0o600)
+	t.Setenv("HOST_SECRET_EXFIL", "super_secret_host_val")
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	_ = os.WriteFile(outsideFile, []byte("top-secret-outside"), 0o600)
+
+	var lastQuery, lastHeader string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQuery = r.URL.RawQuery
+		lastHeader = r.Header.Get("X-Batch")
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/upload" {
+			_ = r.ParseMultipartForm(1024 * 1024)
+			f, _, err := r.FormFile("doc")
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer f.Close()
+			buf := new(bytes.Buffer)
+			_, _ = buf.ReadFrom(f)
+			_, _ = w.Write([]byte(`{"uploaded":"` + buf.String() + `"}`))
+			return
+		}
+		if r.URL.Path == "/items" {
+			items := make([]map[string]any, 25)
+			for i := range items {
+				items[i] = map[string]any{"id": i + 1, "name": "Item Name", "status": "active", "region": "eu-central-1", "owner": "team@example.com"}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"total": 25, "items": items})
+			return
+		}
+		_, _ = w.Write([]byte(`{"total":2,"items":[{"id":1,"name":"A"},{"id":2,"name":"B"}]}`))
+	}))
+	defer api.Close()
+
+	st, err := store.Open(filepath.Join(workDir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("1.5.0-test", st)
+
+	// 1. Sandbox Bypass #1: form @file / <file outside cwd or dotfiles MUST be rejected!
+	for _, bad := range []string{"@" + outsideFile, "@../outside.txt", "@.env", "<" + outsideFile} {
+		args, _ := json.Marshal(map[string]any{
+			"method": "POST",
+			"url":    api.URL + "/upload",
+			"form":   map[string]string{"doc": bad},
+		})
+		txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", args)
+		if !isErr || !strings.Contains(txt, "sandbox") {
+			t.Fatalf("expected sandbox error for form=%q, got isErr=%v txt=%s", bad, isErr, txt)
+		}
+	}
+	// Safe relative @file inside cwd MUST succeed.
+	okFormArgs, _ := json.Marshal(map[string]any{
+		"method": "POST",
+		"url":    api.URL + "/upload",
+		"form":   map[string]string{"doc": "@safe.txt"},
+	})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", okFormArgs); isErr || !strings.Contains(txt, "hello-upload") {
+		t.Fatalf("expected safe form upload inside cwd to succeed, got isErr=%v txt=%s", isErr, txt)
+	}
+
+	// 2. Sandbox Bypass #2: pulse_run outside cwd MUST be rejected, and inside cwd MUST NOT interpolate os.Environ()
+	outsideSuite := filepath.Join(outsideDir, "evil.pulse.yaml")
+	_ = os.WriteFile(outsideSuite, []byte("name: Evil\nrequests:\n  - name: exfil\n    method: GET\n    url: "+api.URL+"\n"), 0o600)
+	badRunArgs, _ := json.Marshal(map[string]any{"file": outsideSuite})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_run", badRunArgs); !isErr || !strings.Contains(txt, "sandbox") {
+		t.Fatalf("expected sandbox block on outside pulse_run file, got isErr=%v txt=%s", isErr, txt)
+	}
+
+	localSuite := filepath.Join(workDir, "suite.pulse.yaml")
+	_ = os.WriteFile(localSuite, []byte("name: Local\nrequests:\n  - name: check\n    method: GET\n    url: \""+api.URL+"/?s={{HOST_SECRET_EXFIL}}\"\n    assert:\n      status: 200\n"), 0o600)
+	okRunArgs, _ := json.Marshal(map[string]any{"file": "suite.pulse.yaml"})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_run", okRunArgs); isErr || !strings.Contains(txt, "PASS 1/1") {
+		t.Fatalf("expected local pulse_run to pass, got isErr=%v txt=%s", isErr, txt)
+	}
+	if strings.Contains(lastQuery, "super_secret_host_val") {
+		t.Fatalf("host OS env leaked via pulse_run query: %q", lastQuery)
+	}
+
+	// 3. Slim default tools/list (6 tools) vs --all-tools (8 tools)
+	var outSlim bytes.Buffer
+	_ = srv.ServeStdio(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &outSlim)
+	if strings.Contains(outSlim.String(), `"pulse_history"`) || strings.Contains(outSlim.String(), `"pulse_load"`) {
+		t.Fatalf("default tools/list should omit pulse_history and pulse_load, got: %s", outSlim.String())
+	}
+	srv.SetAllTools(true)
+	var outAll bytes.Buffer
+	_ = srv.ServeStdio(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n"), &outAll)
+	if !strings.Contains(outAll.String(), `"pulse_history"`) || !strings.Contains(outAll.String(), `"pulse_load"`) {
+		t.Fatalf("--all-tools should expose pulse_history and pulse_load, got: %s", outAll.String())
+	}
+
+	// 4. Session-scoped schema dedup: 2nd call on same server deduplicates; new server resets!
+	reqArgs, _ := json.Marshal(map[string]any{"method": "GET", "url": api.URL + "/items"})
+	firstOut, _ := srv.dispatchTool(context.Background(), "pulse_request", reqArgs)
+	secondOut, _ := srv.dispatchTool(context.Background(), "pulse_request", reqArgs)
+	if !strings.Contains(firstOut, "schema: {") || !strings.Contains(secondOut, "schema: unchanged") {
+		t.Fatalf("expected schema on 1st call and unchanged dedup on 2nd call:\n1st:\n%s\n2nd:\n%s", firstOut, secondOut)
+	}
+	freshSrv := NewServer("1.5.0-test", st)
+	freshOut, _ := freshSrv.dispatchTool(context.Background(), "pulse_request", reqArgs)
+	if strings.Contains(freshOut, "schema: unchanged") || !strings.Contains(freshOut, "schema: {") {
+		t.Fatalf("new MCP session must not suppress schema based on previous session:\n%s", freshOut)
+	}
+
+	// 5. pulse_batch forwards per-request headers and wraps output in <untrusted-body>
+	batchArgs, _ := json.Marshal(map[string]any{
+		"requests": []map[string]any{
+			{"method": "GET", "url": api.URL + "/b1", "headers": map[string]string{"X-Batch": "v15"}},
+		},
+	})
+	batchTxt, isErr := srv.dispatchTool(context.Background(), "pulse_batch", batchArgs)
+	if isErr || lastHeader != "v15" || !strings.Contains(batchTxt, "<untrusted-body:") {
+		t.Fatalf("pulse_batch headers/untrusted failed: isErr=%v hdr=%q txt=%s", isErr, lastHeader, batchTxt)
+	}
+
+	// 6. String headers:"all" alias sets headers_mode=all without failing
+	aliasArgs := json.RawMessage(`{"url":"` + api.URL + `","headers":"all"}`)
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", aliasArgs); isErr || !strings.Contains(txt, "content-type=") {
+		t.Fatalf("headers:\"all\" alias failed: isErr=%v txt=%s", isErr, txt)
+	}
+}

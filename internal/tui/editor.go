@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/lux0ra/pulse/internal/collection"
+	"github.com/lux0ra/pulse/internal/fsutil"
 	"github.com/lux0ra/pulse/internal/security"
 )
 
@@ -41,7 +42,7 @@ func (m *model) openBodyInEditorCmd() tea.Cmd {
 	_, _ = tmpFile.WriteString(initial)
 	_ = tmpFile.Close()
 
-	parts := strings.Fields(editor)
+	parts := splitEditorCommand(editor)
 	cmd := exec.Command(parts[0], append(parts[1:], tmpPath)...)
 	return tea.ExecProcess(cmd, func(execErr error) tea.Msg {
 		defer os.Remove(tmpPath)
@@ -72,8 +73,59 @@ func resolveEditor() string {
 	return "vi"
 }
 
-// saveCurrentRequestToCollection appends the active Send-view request to the active YAML collection
-// (or creates pulse.yaml if none exists), auto-redacting sensitive headers into {{VAR}} placeholders.
+// splitEditorCommand splits $VISUAL/$EDITOR preserving quoted paths and paths containing spaces
+// (e.g. `"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --wait` or `C:\Program Files\...`).
+func splitEditorCommand(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return []string{"vi"}
+	}
+	// If the entire string is an existing executable path containing spaces, don't split it!
+	if info, err := os.Stat(s); err == nil && !info.IsDir() {
+		return []string{s}
+	}
+	var out []string
+	var cur strings.Builder
+	inS, inD, esc := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			cur.WriteByte(c)
+			esc = false
+			continue
+		}
+		if c == '\\' && !inS && runtime.GOOS != "windows" {
+			esc = true
+			continue
+		}
+		if c == '\'' && !inD {
+			inS = !inS
+			continue
+		}
+		if c == '"' && !inS {
+			inD = !inD
+			continue
+		}
+		if !inS && !inD && (c == ' ' || c == '\t') {
+			if cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	if len(out) == 0 {
+		return []string{"vi"}
+	}
+	return out
+}
+
+// saveCurrentRequestToCollection updates the loaded step in-place (preserving YAML comments via yaml.Node)
+// or appends a new step to the active YAML collection, auto-redacting secrets into {{VAR}} placeholders.
 func (m *model) saveCurrentRequestToCollection() (string, string, error) {
 	rawURL := strings.TrimSpace(m.urlInput.Value())
 	if rawURL == "" {
@@ -82,30 +134,50 @@ func (m *model) saveCurrentRequestToCollection() (string, string, error) {
 	method := httpMethods[m.methodIdx]
 
 	targetPath := "pulse.yaml"
-	var col *collection.Collection
-	if len(m.collections) > 0 && m.colIdx < len(m.collections) && m.collections[m.colIdx].FilePath != "" {
+	if m.editingColPath != "" {
+		targetPath = m.editingColPath
+	} else if len(m.collections) > 0 && m.colIdx < len(m.collections) && m.collections[m.colIdx].FilePath != "" {
 		targetPath = m.collections[m.colIdx].FilePath
-		if loaded, err := collection.Load(targetPath); err == nil {
-			col = loaded
-		}
 	}
-	if col == nil {
-		if loaded, err := collection.Load(targetPath); err == nil {
-			col = loaded
-		} else {
-			col = &collection.Collection{
-				Name:     "Pulse Collection",
-				FilePath: targetPath,
-			}
+
+	var col *collection.Collection
+	if loaded, err := collection.Load(targetPath); err == nil {
+		col = loaded
+	} else {
+		col = &collection.Collection{
+			Name:     "Pulse Collection",
+			FilePath: targetPath,
 		}
 	}
 
-	stepName := deriveStepName(method, rawURL, col.Requests)
+	updatingExisting := false
+	stepName := ""
+	if m.editingStepName != "" {
+		for _, r := range col.Requests {
+			if strings.EqualFold(r.Name, m.editingStepName) {
+				stepName = r.Name
+				updatingExisting = true
+				break
+			}
+		}
+	}
+	if stepName == "" {
+		stepName = deriveStepName(method, rawURL, col.Requests)
+	}
+
 	safeHeaders := make(map[string]string)
 	for _, kv := range splitHeaderSpecs(m.hdrInput.Value()) {
 		k, v := kv[0], kv[1]
 		if security.IsSensitiveHeader(k) && v != "" && !strings.Contains(v, "{{") && !strings.Contains(v, "${") {
-			v = "{{" + strings.ToUpper(strings.ReplaceAll(k, "-", "_")) + "}}"
+			if strings.EqualFold(k, "authorization") {
+				if parts := strings.SplitN(v, " ", 2); len(parts) == 2 && parts[0] != "" {
+					v = parts[0] + " {{" + strings.ToUpper(parts[0]) + "_TOKEN}}"
+				} else {
+					v = "{{AUTHORIZATION}}"
+				}
+			} else {
+				v = "{{" + strings.ToUpper(strings.ReplaceAll(k, "-", "_")) + "}}"
+			}
 		}
 		safeHeaders[k] = v
 	}
@@ -123,54 +195,110 @@ func (m *model) saveCurrentRequestToCollection() (string, string, error) {
 		}
 	}
 
-	safeURL := rawURL
-	if !strings.Contains(rawURL, "{{") && !strings.Contains(rawURL, "${") {
-		safeURL = security.NewRedactor().RedactURL(rawURL)
-	}
+	// RedactURL now safely preserves {{var}} placeholders while scrubbing real userinfo/query secrets.
+	safeURL := security.NewRedactor().RedactURL(rawURL)
 
-	col.Requests = append(col.Requests, collection.RequestSpec{
+	newSpec := collection.RequestSpec{
 		Name:    stepName,
 		Method:  method,
 		URL:     safeURL,
 		Headers: safeHeaders,
 		Body:    bodyVal,
-	})
+	}
 
-	data, err := yaml.Marshal(col)
+	data, err := upsertCollectionYAML(targetPath, col, newSpec, updatingExisting)
 	if err != nil {
 		return "", "", err
 	}
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".pulse-col-*.tmp")
-	if err != nil {
+	if err := fsutil.AtomicWriteFile(targetPath, data, 0o600); err != nil {
 		return "", "", err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return "", "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", "", err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return "", "", err
-	}
-	cleanup = false
+	m.editingStepName = stepName
+	m.editingColPath = targetPath
 	m.loadCollections()
 	m.loadEnvironments()
 	return stepName, filepath.Base(targetPath), nil
+}
+
+// upsertCollectionYAML preserves existing YAML comments & formatting via yaml.Node when updating/appending.
+func upsertCollectionYAML(targetPath string, col *collection.Collection, spec collection.RequestSpec, updateExisting bool) ([]byte, error) {
+	raw, err := os.ReadFile(targetPath)
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		var doc yaml.Node
+		if yaml.Unmarshal(raw, &doc) == nil && doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
+			root := doc.Content[0]
+			var reqSeq *yaml.Node
+			for i := 0; i+1 < len(root.Content); i += 2 {
+				if root.Content[i].Value == "requests" && root.Content[i+1].Kind == yaml.SequenceNode {
+					reqSeq = root.Content[i+1]
+					break
+				}
+			}
+			var stepNode yaml.Node
+			if stepNode.Encode(spec) == nil {
+				if reqSeq == nil {
+					kNode := &yaml.Node{Kind: yaml.ScalarNode, Value: "requests"}
+					reqSeq = &yaml.Node{Kind: yaml.SequenceNode}
+					root.Content = append(root.Content, kNode, reqSeq)
+				}
+				replaced := false
+				if updateExisting {
+					for idx, item := range reqSeq.Content {
+						if item.Kind == yaml.MappingNode && yamlMappingValue(item, "name") == spec.Name {
+							// Preserve existing assertions/extract/depends_on if user didn't touch them in Send view.
+							preserveField := func(key string) {
+								for j := 0; j+1 < len(item.Content); j += 2 {
+									if item.Content[j].Value == key {
+										stepNode.Content = append(stepNode.Content, item.Content[j], item.Content[j+1])
+										return
+									}
+								}
+							}
+							preserveField("extract")
+							preserveField("assert")
+							preserveField("depends_on")
+							reqSeq.Content[idx] = &stepNode
+							replaced = true
+							break
+						}
+					}
+				}
+				if !replaced {
+					reqSeq.Content = append(reqSeq.Content, &stepNode)
+				}
+				var buf bytes.Buffer
+				enc := yaml.NewEncoder(&buf)
+				enc.SetIndent(2)
+				if encErr := enc.Encode(&doc); encErr == nil {
+					_ = enc.Close()
+					return buf.Bytes(), nil
+				}
+			}
+		}
+	}
+
+	if updateExisting {
+		for i := range col.Requests {
+			if strings.EqualFold(col.Requests[i].Name, spec.Name) {
+				spec.Extract = col.Requests[i].Extract
+				spec.Assert = col.Requests[i].Assert
+				spec.DependsOn = col.Requests[i].DependsOn
+				col.Requests[i] = spec
+				return yaml.Marshal(col)
+			}
+		}
+	}
+	col.Requests = append(col.Requests, spec)
+	return yaml.Marshal(col)
+}
+
+func yamlMappingValue(m *yaml.Node, key string) string {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1].Value
+		}
+	}
+	return ""
 }
 
 func deriveStepName(method, rawURL string, existing []collection.RequestSpec) string {

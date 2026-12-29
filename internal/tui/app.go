@@ -115,11 +115,13 @@ type model struct {
 	vpReady     bool
 
 	// Tests (Collections)
-	collections []*collection.Collection
-	colIdx      int
-	stepIdx     int
-	lastReport  *collection.RunReport
-	stepStatus  map[string]collection.StepResult
+	collections     []*collection.Collection
+	colIdx          int
+	stepIdx         int
+	lastReport      *collection.RunReport
+	stepStatus      map[string]collection.StepResult
+	editingStepName string // tracks step loaded via Tests -> Edit so Ctrl+S updates in-place
+	editingColPath  string
 
 	// History
 	history    []store.EntryMeta
@@ -266,6 +268,13 @@ func (m *model) loadEnvironments() {
 	}
 }
 
+func (m model) shouldTick() bool {
+	if m.loading {
+		return true
+	}
+	return m.view == viewSend && !m.hasResp && m.curErr == "" && !m.showPalette && !m.showEnvModal
+}
+
 func (m model) Init() tea.Cmd {
 	return tea.Batch(textinput.Blink, ambientTickCmd())
 }
@@ -273,6 +282,9 @@ func (m model) Init() tea.Cmd {
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case ambientTickMsg:
+		if !m.shouldTick() {
+			return m, nil
+		}
 		// Gently tick for subtle welcome particles or in-flight ECG pulse wave.
 		m.tick++
 		return m, ambientTickCmd()
@@ -327,12 +339,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.curErr = ""
 			m.lastReport = msg.report
+			var lastRef string
 			for _, st := range msg.report.Steps {
 				m.stepStatus[st.Name] = st
 				if st.Analysis != nil {
 					m.curMeta = st.Meta
 					m.curAnalysis = st.Analysis
+					m.curRaw = ""
+					m.curDiff = ""
 					m.hasResp = true
+					lastRef = st.Ref
 					m.computeCurSavings()
 				}
 			}
@@ -344,6 +360,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshHistory()
 			if m.store != nil {
 				m.stats = m.store.ReadStats()
+			}
+			m.syncViewport()
+			if lastRef != "" {
+				return m, m.inspectRefCmd(lastRef, "")
 			}
 		}
 		m.syncViewport()
@@ -551,8 +571,15 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "f4", "ctrl+4", "ctrl+g":
 		m.showPalette, m.showEnvModal = false, false
 		return m, m.switchView(viewMCP)
-	case "ctrl+m":
+	case "ctrl+t", "alt+m":
 		m.methodIdx = (m.methodIdx + 1) % len(httpMethods)
+		return m, nil
+	case "ctrl+y":
+		if m.view != viewMCP && m.hasResp {
+			txt := m.currentResponseCopyText()
+			m.notice = "Copied response to clipboard"
+			return m, copyOSC52(txt, m.interactive)
+		}
 		return m, nil
 	case "ctrl+b":
 		if m.view == viewSend {
@@ -761,23 +788,23 @@ func (m model) updateTests(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "j", "down":
 		if m.stepIdx < len(col.Requests)-1 {
 			m.stepIdx++
-			m.selectTestStep()
+			return m, m.selectTestStep()
 		}
 	case "k", "up":
 		if m.stepIdx > 0 {
 			m.stepIdx--
-			m.selectTestStep()
+			return m, m.selectTestStep()
 		}
 	case "enter":
 		if m.stepIdx < len(col.Requests) {
 			m.loading = true
 			m.notice = "Running " + col.Requests[m.stepIdx].Name
-			return m, m.runSuiteCmd(col, col.Requests[m.stepIdx].Name)
+			return m, tea.Batch(m.runSuiteCmd(col, col.Requests[m.stepIdx].Name), ambientTickCmd())
 		}
 	case "r":
 		m.loading = true
 		m.notice = "Running " + col.Name
-		return m, m.runSuiteCmd(col, "")
+		return m, tea.Batch(m.runSuiteCmd(col, ""), ambientTickCmd())
 	case "e":
 		m.loadSelectedTestIntoSend()
 	case "[":
@@ -800,21 +827,28 @@ func (m model) updateTests(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *model) selectTestStep() {
+func (m *model) selectTestStep() tea.Cmd {
 	if len(m.collections) == 0 {
-		return
+		return nil
 	}
 	col := m.collections[m.colIdx]
 	if m.stepIdx >= len(col.Requests) {
-		return
+		return nil
 	}
 	step := col.Requests[m.stepIdx]
 	if res, ok := m.stepStatus[step.Name]; ok && res.Analysis != nil {
 		m.curMeta = res.Meta
 		m.curAnalysis = res.Analysis
+		m.curRaw = ""
+		m.curDiff = ""
 		m.hasResp = true
+		m.computeCurSavings()
 		m.syncViewport()
+		if res.Ref != "" && m.store != nil {
+			return m.inspectRefCmd(res.Ref, "")
+		}
 	}
+	return nil
 }
 
 func (m model) updateHistory(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -873,16 +907,10 @@ func (m *model) switchView(v viewMode) tea.Cmd {
 		m.refreshMCPClients()
 	}
 	m.syncViewport()
-	return nil
-}
-
-func (m *model) cycleEnv() {
-	if len(m.envNames) == 0 {
-		return
+	if m.shouldTick() {
+		return ambientTickCmd()
 	}
-	m.envIdx = (m.envIdx + 1) % len(m.envNames)
-	m.activeEnv = m.envNames[m.envIdx]
-	m.notice = "Environment: " + m.activeEnv
+	return nil
 }
 
 func (m *model) cycleSendFocus(dir int) {
@@ -1005,10 +1033,19 @@ func (m *model) sendRequestCmd() tea.Cmd {
 	m.loading = true
 	m.notice = "Sending " + method + " " + rawURL
 	ctx, seq := m.nextReqCtx()
+	var activeCol *collection.Collection
+	if len(m.collections) > 0 && m.colIdx < len(m.collections) {
+		activeCol = m.collections[m.colIdx]
+	}
 
-	return func() tea.Msg {
+	reqCmd := func() tea.Msg {
 		redactor := security.NewRedactor()
-		vars := security.LoadEnv(".", envName, redactor)
+		var vars map[string]string
+		if activeCol != nil {
+			vars, _ = activeCol.BuildVars(".", envName, nil, redactor)
+		} else {
+			vars = security.LoadEnv(".", envName, redactor)
+		}
 		urlExpanded := collection.Interpolate(rawURL, vars)
 
 		hdrs := make(http.Header)
@@ -1080,6 +1117,7 @@ func (m *model) sendRequestCmd() tea.Cmd {
 			diffText: diffText,
 		}
 	}
+	return tea.Batch(reqCmd, ambientTickCmd())
 }
 
 func (m *model) runSuiteCmd(col *collection.Collection, only string) tea.Cmd {
@@ -1128,7 +1166,17 @@ func (m *model) inspectRefCmd(ref, pickExpr string) tea.Cmd {
 		}
 		var pickOut string
 		if strings.TrimSpace(pickExpr) != "" {
-			val, pErr := shrink.Pick(bytes.NewReader(rawBuf.Bytes()), pickExpr)
+			// Rewind or re-open full cached body so --pick works on >64KB JSON responses without truncation!
+			var pickReader io.Reader
+			if _, sErr := f.Seek(0, io.SeekStart); sErr == nil {
+				pickReader = f
+			} else if f2, _, oErr := m.store.OpenBody(ref); oErr == nil {
+				defer f2.Close()
+				pickReader = f2
+			} else {
+				pickReader = bytes.NewReader(rawBuf.Bytes())
+			}
+			val, pErr := shrink.Pick(pickReader, pickExpr)
 			if pErr != nil {
 				pickOut = "Filter error: " + pErr.Error()
 			} else {
@@ -1522,9 +1570,19 @@ func (m model) viewTestsScreen(w, availH int) string {
 
 	leftPanel := m.theme.cardActive.Width(leftW).Height(availH - 2).Render(strings.Join(rows, "\n"))
 
+	subPills := make([]string, len(respModes))
+	for i, name := range respModes {
+		if i == m.respMode {
+			subPills[i] = m.theme.chipActive.Render(name)
+		} else {
+			subPills[i] = m.theme.chip.Render(name)
+		}
+	}
+	rightHeader := "\n" + strings.Join(subPills, "  ") + "\n" + m.theme.hr(rightW-4) + "\n"
+
 	rightBody := m.theme.muted.Render("Press Enter to run the selected step, or 'r' to run the full collection.")
 	if m.hasResp {
-		rightBody = m.viewport.View()
+		rightBody = rightHeader + m.viewport.View()
 	}
 	if len(col.Requests) > m.stepIdx {
 		if sr, ok := m.stepStatus[col.Requests[m.stepIdx].Name]; ok && len(sr.Failures) > 0 {
@@ -1695,14 +1753,7 @@ func prettyPreview(s string) string {
 }
 
 func estimateRawTokens(meta store.EntryMeta) int64 {
-	hdrBytes := int64(len(meta.Status) + 12)
-	for k, vals := range meta.Headers {
-		hdrBytes += int64(len(k) + 4)
-		for _, v := range vals {
-			hdrBytes += int64(len(v) + 2)
-		}
-	}
-	return (meta.BodySize + hdrBytes) * 10 / 34
+	return shrink.EstimateRawTokens(meta.BodySize, meta.Headers)
 }
 
 func formatTokenCount(n int64) string {

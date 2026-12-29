@@ -233,9 +233,10 @@ func SummarizeJSONStream(r io.Reader) (*JSONSummary, error) {
 }
 
 type sampleObj struct {
-	keys  []string
-	vals  map[string]any
-	total int
+	keys       []string
+	vals       map[string]any
+	total      int
+	dynamicMap bool
 }
 
 type sampleArr struct {
@@ -293,6 +294,9 @@ func parseStreamToken(dec *json.Decoder, tok json.Token, schema *schemaNode, dep
 			}
 			if obj != nil {
 				obj.total = keyCount
+				if keyCount >= 6 {
+					_, obj.dynamicMap = schema.tryFormatDynamicMap(depth, keyCount)
+				}
 				return obj, "object", keyCount, nil
 			}
 			return nil, "object", keyCount, nil
@@ -580,12 +584,16 @@ func formatCompactValue(v any, depth int) string {
 		if x == nil {
 			return "{}"
 		}
-		parts := make([]string, 0, len(x.keys)+1)
-		for _, k := range x.keys {
+		keys := x.keys
+		if x.dynamicMap && len(keys) > maxSampleArrayItems {
+			keys = keys[:maxSampleArrayItems]
+		}
+		parts := make([]string, 0, len(keys)+1)
+		for _, k := range keys {
 			parts = append(parts, k+"="+formatCompactValue(x.vals[k], depth+1))
 		}
-		if x.total > len(x.keys) {
-			parts = append(parts, fmt.Sprintf("+%d_keys", x.total-len(x.keys)))
+		if x.total > len(keys) {
+			parts = append(parts, fmt.Sprintf("+%d_keys", x.total-len(keys)))
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
 	case *sampleArr:

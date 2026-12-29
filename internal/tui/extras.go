@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -164,8 +165,8 @@ func highlightJSON(s string) string {
 	return b.String()
 }
 
-// copyOSC52 copies text to the system clipboard via ANSI OSC 52 on stderr (avoids racing
-// Bubble Tea's stdout renderer, works locally and over SSH, 0 extra deps).
+// copyOSC52 copies text to the system clipboard (using native OS clipboard first via
+// atotto/clipboard for macOS Terminal.app/Linux/Windows, plus tmux-aware ANSI OSC 52 for SSH).
 func copyOSC52(text string, interactive bool) tea.Cmd {
 	return func() tea.Msg {
 		if !interactive || text == "" {
@@ -174,9 +175,14 @@ func copyOSC52(text string, interactive bool) tea.Cmd {
 		if len(text) > 64*1024 {
 			text = text[:64*1024]
 		}
+		_ = clipboard.WriteAll(text)
 		enc := base64.StdEncoding.EncodeToString([]byte(text))
 		osc52Mu.Lock()
-		_, _ = fmt.Fprintf(os.Stderr, "\x1b]52;c;%s\a", enc)
+		if os.Getenv("TMUX") != "" {
+			_, _ = fmt.Fprintf(os.Stderr, "\x1bPtmux;\x1b\x1b]52;c;%s\a\x1b\\", enc)
+		} else {
+			_, _ = fmt.Fprintf(os.Stderr, "\x1b]52;c;%s\a", enc)
+		}
 		osc52Mu.Unlock()
 		return nil
 	}
@@ -191,12 +197,12 @@ type paletteItem struct {
 
 var defaultPaletteItems = []paletteItem{
 	{id: "send", title: "Send Request", shortcut: "Enter", desc: "Execute the current HTTP request"},
-	{id: "method", title: "Cycle HTTP Method", shortcut: "Ctrl+M", desc: "Switch GET / POST / PUT / PATCH / DELETE"},
+	{id: "method", title: "Cycle HTTP Method", shortcut: "Ctrl+T", desc: "Switch GET / POST / PUT / PATCH / DELETE"},
 	{id: "extras", title: "Toggle Headers & Body", shortcut: "Ctrl+B", desc: "Show or hide request headers and body inputs"},
 	{id: "edit_body", title: "Edit Body in $EDITOR", shortcut: "Ctrl+O", desc: "Open multiline JSON/text request body in external editor"},
-	{id: "save_req", title: "Save Request to Collection", shortcut: "Ctrl+S", desc: "Append current request to active .pulse.yaml (secrets masked)"},
+	{id: "save_req", title: "Save Request to Collection", shortcut: "Ctrl+S", desc: "Save/update request in active .pulse.yaml (secrets masked)"},
 	{id: "filter", title: "Filter JSON (--pick)", shortcut: "Ctrl+F", desc: "Extract fields offline from cached response"},
-	{id: "copy_resp", title: "Copy Response", shortcut: "y", desc: "Copy current response view to clipboard"},
+	{id: "copy_resp", title: "Copy Response", shortcut: "Ctrl+Y", desc: "Copy current response view to clipboard"},
 	{id: "copy_curl", title: "Copy as curl", shortcut: "C", desc: "Copy reproducible redacted curl command"},
 	{id: "view_send", title: "Go to Send", shortcut: "F1", desc: "Request composer and response inspector"},
 	{id: "view_tests", title: "Go to Tests", shortcut: "F2", desc: "YAML API test collections runner"},

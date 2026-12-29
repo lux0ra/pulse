@@ -51,12 +51,16 @@ func main() {
 
 	cliCache := filepath.Join(tmpDir, "cli-cache")
 	mcpCache := filepath.Join(tmpDir, "mcp-cache")
+	rssCache := filepath.Join(tmpDir, "rss-cache")
+	jqCache := filepath.Join(tmpDir, "jq-cache")
 
 	srv := startFixtureServer()
 	defer srv.Close()
 
 	cliEnv := append(os.Environ(), "PULSE_CACHE_DIR="+cliCache)
 	mcpEnv := append(os.Environ(), "PULSE_CACHE_DIR="+mcpCache)
+	rssEnv := append(os.Environ(), "PULSE_CACHE_DIR="+rssCache)
+	jqEnv := append(os.Environ(), "PULSE_CACHE_DIR="+jqCache)
 	var failures []string
 
 	fmt.Printf("# Pulse Benchmark Report (%s/%s)\n\n", runtime.GOOS, runtime.GOARCH)
@@ -74,7 +78,7 @@ func main() {
 		failures = append(failures, fmt.Sprintf("binary size %.2f MB > %.0f MB", sizeMB, maxBinaryMB))
 	}
 
-	// 2. Startup latency (warm median of 25 runs)
+	// 2. Startup latency & end-to-end localhost HTTP latency (warm median of 25 runs)
 	_, _ = runCmd(absPulse, []string{"--version"}, cliEnv)
 	pulseStartMs := medianDurationMs(25, func() {
 		_, _ = runCmd(absPulse, []string{"--version"}, cliEnv)
@@ -87,23 +91,49 @@ func main() {
 		failures = append(failures, fmt.Sprintf("startup %.2f ms > %.0f ms", pulseStartMs, maxStartupMs))
 	}
 
-	// 3. Memory (Max RSS) — regular request & large streaming response
-	_, regRSSMB, err := runCmdRSS(absPulse, []string{"get", "--no-cache", srv.URL + "/list"}, cliEnv)
+	_, _ = runCmd(absPulse, []string{"get", "--no-cache", srv.URL + "/health"}, cliEnv)
+	pulseE2EMs := medianDurationMs(25, func() {
+		_, _ = runCmd(absPulse, []string{"get", "--no-cache", srv.URL + "/health"}, cliEnv)
+	})
+	curlE2EMs := medianDurationMs(25, func() {
+		_, _ = runCmd("curl", []string{"-sS", srv.URL + "/health"}, cliEnv)
+	})
+
+	// 3. Memory (Max RSS) — measured BOTH without cache and with default disk caching enabled
+	_, regNoCacheRSSMB, err := runCmdRSS(absPulse, []string{"get", "--no-cache", srv.URL + "/list"}, rssEnv)
 	if err != nil {
-		fatalf("regular request failed: %v", err)
+		fatalf("regular request (--no-cache) failed: %v", err)
 	}
-	regStatus := passFail(regRSSMB <= maxRegularRSSMB)
-	if regRSSMB > maxRegularRSSMB {
-		failures = append(failures, fmt.Sprintf("regular RSS %.2f MB > %.0f MB", regRSSMB, maxRegularRSSMB))
+	regNoCacheStatus := passFail(regNoCacheRSSMB <= maxRegularRSSMB)
+	if regNoCacheRSSMB > maxRegularRSSMB {
+		failures = append(failures, fmt.Sprintf("regular RSS (--no-cache) %.2f MB > %.0f MB", regNoCacheRSSMB, maxRegularRSSMB))
 	}
 
-	_, streamRSSMB, err := runCmdRSS(absPulse, []string{"get", "--no-cache", srv.URL + "/stream-large"}, cliEnv)
+	_, regCachedRSSMB, err := runCmdRSS(absPulse, []string{"get", srv.URL + "/list"}, rssEnv)
 	if err != nil {
-		fatalf("streaming request failed: %v", err)
+		fatalf("regular request (cached) failed: %v", err)
 	}
-	streamStatus := passFail(streamRSSMB <= maxStreamRSSMB)
-	if streamRSSMB > maxStreamRSSMB {
-		failures = append(failures, fmt.Sprintf("streaming %dMB RSS %.2f MB > %.0f MB", streamPayloadMB, streamRSSMB, maxStreamRSSMB))
+	regCachedStatus := passFail(regCachedRSSMB <= maxRegularRSSMB)
+	if regCachedRSSMB > maxRegularRSSMB {
+		failures = append(failures, fmt.Sprintf("regular RSS (cached) %.2f MB > %.0f MB", regCachedRSSMB, maxRegularRSSMB))
+	}
+
+	_, streamNoCacheRSSMB, err := runCmdRSS(absPulse, []string{"get", "--no-cache", srv.URL + "/stream-large"}, rssEnv)
+	if err != nil {
+		fatalf("streaming request (--no-cache) failed: %v", err)
+	}
+	streamNoCacheStatus := passFail(streamNoCacheRSSMB <= maxStreamRSSMB)
+	if streamNoCacheRSSMB > maxStreamRSSMB {
+		failures = append(failures, fmt.Sprintf("streaming %dMB RSS (--no-cache) %.2f MB > %.0f MB", streamPayloadMB, streamNoCacheRSSMB, maxStreamRSSMB))
+	}
+
+	_, streamCachedRSSMB, err := runCmdRSS(absPulse, []string{"get", srv.URL + "/stream-large"}, rssEnv)
+	if err != nil {
+		fatalf("streaming request (cached) failed: %v", err)
+	}
+	streamCachedStatus := passFail(streamCachedRSSMB <= maxStreamRSSMB)
+	if streamCachedRSSMB > maxStreamRSSMB {
+		failures = append(failures, fmt.Sprintf("streaming %dMB RSS (cached) %.2f MB > %.0f MB", streamPayloadMB, streamCachedRSSMB, maxStreamRSSMB))
 	}
 
 	fmt.Println("## 1. Lightweight Targets")
@@ -111,32 +141,47 @@ func main() {
 	fmt.Println("| Metric | Measured | Target | Status |")
 	fmt.Println("|---|---:|---:|:---:|")
 	fmt.Printf("| Binary Size | **%.2f MB**%s | ≤ %.0f MB | %s |\n", sizeMB, liteNote, maxBinaryMB, sizeStatus)
-	fmt.Printf("| Startup (median, 25 runs) | **%.2f ms** (curl: %.2f ms) | ≤ %.0f ms | %s |\n", pulseStartMs, curlStartMs, maxStartupMs, startStatus)
-	fmt.Printf("| Peak RSS (regular JSON req) | **%.2f MB** | ≤ %.0f MB | %s |\n", regRSSMB, maxRegularRSSMB, regStatus)
-	fmt.Printf("| Peak RSS (%d MB streaming JSON) | **%.2f MB** | ≤ %.0f MB | %s |\n", streamPayloadMB, streamRSSMB, maxStreamRSSMB, streamStatus)
+	fmt.Printf("| Startup (`--version`, median 25 runs) | **%.2f ms** (curl: %.2f ms) | ≤ %.0f ms | %s |\n", pulseStartMs, curlStartMs, maxStartupMs, startStatus)
+	fmt.Printf("| End-to-End Localhost GET (median 25 runs) | **%.2f ms** (curl: %.2f ms) | info | INFO |\n", pulseE2EMs, curlE2EMs)
+	fmt.Printf("| Peak RSS (regular JSON, `--no-cache`) | **%.2f MB** | ≤ %.0f MB | %s |\n", regNoCacheRSSMB, maxRegularRSSMB, regNoCacheStatus)
+	fmt.Printf("| Peak RSS (regular JSON, default disk cache) | **%.2f MB** | ≤ %.0f MB | %s |\n", regCachedRSSMB, maxRegularRSSMB, regCachedStatus)
+	fmt.Printf("| Peak RSS (%d MB streaming JSON, `--no-cache`) | **%.2f MB** | ≤ %.0f MB | %s |\n", streamPayloadMB, streamNoCacheRSSMB, maxStreamRSSMB, streamNoCacheStatus)
+	fmt.Printf("| Peak RSS (%d MB streaming JSON, default cache) | **%.2f MB** | ≤ %.0f MB | %s |\n", streamPayloadMB, streamCachedRSSMB, maxStreamRSSMB, streamCachedStatus)
 	fmt.Println()
 
-	// 4. Token efficiency: curl vs Pulse CLI vs Pulse MCP (real stdio JSON-RPC server!)
-	suiteFile := filepath.Join(tmpDir, "bench.pulse.yaml")
+	// 4. Token efficiency: curl -sS (body-only, no synthetic -i inflation) vs Pulse CLI vs Pulse MCP
+	suiteRel := "bench.pulse.yaml"
+	suiteFile := filepath.Join(tmpDir, suiteRel)
 	writeBenchSuite(suiteFile, srv.URL)
 
-	mcpClient, err := startMCPSubprocess(absPulse, mcpEnv)
+	mcpClient, err := startMCPSubprocess(absPulse, tmpDir, mcpEnv, nil)
 	if err != nil {
 		fatalf("start mcp subprocess: %v", err)
 	}
 	defer mcpClient.Close()
 
-	// Measure MCP tools/list discovery overhead once for transparency.
+	// Measure MCP tools/list discovery overhead (default 6 core tools + optional 8-tool --all-tools)
 	toolsListRaw, err := mcpClient.RawCall("tools/list", nil)
 	if err != nil {
 		fatalf("mcp tools/list failed: %v", err)
 	}
+	mcpAllClient, err := startMCPSubprocess(absPulse, tmpDir, mcpEnv, []string{"--all-tools"})
+	if err != nil {
+		fatalf("start mcp --all-tools subprocess: %v", err)
+	}
+	toolsListAllRaw, err := mcpAllClient.RawCall("tools/list", nil)
+	_ = mcpAllClient.Close()
+	if err != nil {
+		fatalf("mcp --all-tools tools/list failed: %v", err)
+	}
+
 	helpAgentOut, _ := runCmd(absPulse, []string{"--help-agent"}, cliEnv)
+	helpAgentFullOut, _ := runCmd(absPulse, []string{"--help-agent=full"}, cliEnv)
 
 	type scenario struct {
 		name     string
 		setup    func()
-		curlArgs [][]string
+		curlArgs [][]string // honest body-only `curl -sS`
 		cliArgs  []string
 		mcpTool  string
 		mcpArgs  map[string]any
@@ -144,86 +189,105 @@ func main() {
 
 	scenarios := []scenario{
 		{
+			name:     "0. Tiny health JSON (`{\"ok\":true}`, worst-case!)",
+			curlArgs: [][]string{{"-sS", srv.URL + "/health"}},
+			cliArgs:  []string{"get", srv.URL + "/health"},
+			mcpTool:  "pulse_request",
+			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/health"},
+		},
+		{
 			name:     "1. REST list (100 objects, ~35KB JSON)",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/list"}},
+			curlArgs: [][]string{{"-sS", srv.URL + "/list"}},
 			cliArgs:  []string{"get", srv.URL + "/list"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/list"},
 		},
 		{
 			name:     "2. Repeat GET /list (schema dedup!)",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/list"}},
+			curlArgs: [][]string{{"-sS", srv.URL + "/list"}},
 			cliArgs:  []string{"get", srv.URL + "/list"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/list"},
 		},
 		{
-			name:     "3. Offline --pick 10 rows (table format)",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/list"}},
+			name:     "3. Dynamic-key JSON map (50 IDs, ~18KB)",
+			curlArgs: [][]string{{"-sS", srv.URL + "/map"}},
+			cliArgs:  []string{"get", srv.URL + "/map"},
+			mcpTool:  "pulse_request",
+			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/map"},
+		},
+		{
+			name:     "4. Offline --pick 10 rows (table format)",
+			curlArgs: [][]string{{"-sS", srv.URL + "/list"}},
 			cliArgs:  []string{"inspect", "@last", "--pick", ".items[0:10].{id,name,status}"},
 			mcpTool:  "pulse_inspect",
 			mcpArgs:  map[string]any{"ref": "@last", "pick": ".items[0:10].{id,name,status}"},
+			setup: func() {
+				// Ensure @last points to /list before offline pick!
+				_, _ = runCmd(absPulse, []string{"get", srv.URL + "/list"}, cliEnv)
+				_, _ = mcpClient.CallTool("pulse_request", map[string]any{"method": "GET", "url": srv.URL + "/list"})
+			},
 		},
 		{
-			name:     "4. JSON with 40KB base64 blob + JWT",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/blob"}},
+			name:     "5. JSON with 40KB base64 blob + JWT",
+			curlArgs: [][]string{{"-sS", srv.URL + "/blob"}},
 			cliArgs:  []string{"get", srv.URL + "/blob"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/blob"},
 		},
 		{
-			name:     "5. 500 JSON error + 40-frame stack trace",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/err-stack"}},
+			name:     "6. 500 JSON error + 40-frame stack trace",
+			curlArgs: [][]string{{"-sS", srv.URL + "/err-stack"}},
 			cliArgs:  []string{"get", srv.URL + "/err-stack"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/err-stack"},
 		},
 		{
-			name:     "6. HTML 500 error page (~20KB)",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/html-500"}},
+			name:     "7. HTML 500 error page (~20KB)",
+			curlArgs: [][]string{{"-sS", srv.URL + "/html-500"}},
 			cliArgs:  []string{"get", srv.URL + "/html-500"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/html-500"},
 		},
 		{
-			name:     "7. HTML docs page (~35KB)",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/html-docs"}},
+			name:     "8. HTML docs page (~35KB)",
+			curlArgs: [][]string{{"-sS", srv.URL + "/html-docs"}},
 			cliArgs:  []string{"get", srv.URL + "/html-docs"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/html-docs"},
 		},
 		{
-			name:     "8. HTML catalog scraping (--dom, 48 cards, bare curl -s)",
+			name:     "9. HTML catalog scraping (--dom, 48 cards)",
 			curlArgs: [][]string{{"-sS", srv.URL + "/html-catalog"}},
 			cliArgs:  []string{"get", "--dom", srv.URL + "/html-catalog"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/html-catalog", "dom": true},
 		},
 		{
-			name:     "9. SSE LLM stream (22 chunks)",
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/sse"}},
+			name:     "10. SSE LLM stream (22 chunks)",
+			curlArgs: [][]string{{"-sS", srv.URL + "/sse"}},
 			cliArgs:  []string{"get", srv.URL + "/sse"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/sse"},
 		},
 		{
-			name: "10. Iterative bugfix (--diff @last)",
+			name: "11. Iterative bugfix (--diff @last)",
 			setup: func() {
 				_, _ = runCmd(absPulse, []string{"get", srv.URL + "/diff-v1"}, cliEnv)
 				_, _ = mcpClient.CallTool("pulse_request", map[string]any{"method": "GET", "url": srv.URL + "/diff-v1"})
 			},
-			curlArgs: [][]string{{"-sS", "-i", srv.URL + "/diff-v2"}},
+			curlArgs: [][]string{{"-sS", srv.URL + "/diff-v2"}},
 			cliArgs:  []string{"get", "--diff", "@last", srv.URL + "/diff-v2"},
 			mcpTool:  "pulse_request",
 			mcpArgs:  map[string]any{"method": "GET", "url": srv.URL + "/diff-v2", "diff_ref": "@last"},
 		},
 		{
-			name: "11. Multi-endpoint check (4 URLs batch)",
+			name: "12. Multi-endpoint check (4 URLs batch)",
 			curlArgs: [][]string{
-				{"-sS", "-i", srv.URL + "/list"},
-				{"-sS", "-i", srv.URL + "/blob"},
-				{"-sS", "-i", srv.URL + "/diff-v1"},
-				{"-sS", "-i", srv.URL + "/html-docs"},
+				{"-sS", srv.URL + "/list"},
+				{"-sS", srv.URL + "/blob"},
+				{"-sS", srv.URL + "/diff-v1"},
+				{"-sS", srv.URL + "/html-docs"},
 			},
 			cliArgs: []string{"batch", "GET", srv.URL + "/list", "GET", srv.URL + "/blob", "GET", srv.URL + "/diff-v1", "GET", srv.URL + "/html-docs"},
 			mcpTool: "pulse_batch",
@@ -237,66 +301,72 @@ func main() {
 			},
 		},
 		{
-			name: "12. Auto-pagination (3 pages)",
+			name: "13. Auto-pagination (3 pages)",
 			curlArgs: [][]string{
-				{"-sS", "-i", srv.URL + "/pages"},
-				{"-sS", "-i", srv.URL + "/pages?cursor=p2"},
-				{"-sS", "-i", srv.URL + "/pages?cursor=p3"},
+				{"-sS", srv.URL + "/pages"},
+				{"-sS", srv.URL + "/pages?cursor=p2"},
+				{"-sS", srv.URL + "/pages?cursor=p3"},
 			},
 			cliArgs: []string{"get", "--paginate", "--max-pages", "5", srv.URL + "/pages"},
 			mcpTool: "pulse_request",
 			mcpArgs: map[string]any{"method": "GET", "url": srv.URL + "/pages", "paginate": true, "max_pages": 5},
 		},
 		{
-			name:     "13. OpenAPI 3.0 spec discovery (30 routes)",
+			name:     "14. OpenAPI 3.0 spec discovery (30 routes)",
 			curlArgs: [][]string{{"-sS", srv.URL + "/openapi.json"}},
 			cliArgs:  []string{"spec", srv.URL + "/openapi.json", "--grep", "orders"},
 			mcpTool:  "pulse_spec",
 			mcpArgs:  map[string]any{"source": srv.URL + "/openapi.json", "grep": "orders"},
 		},
 		{
-			name: "14. 5-step API test suite (all pass)",
+			name: "15. 5-step API test suite (all pass)",
 			curlArgs: [][]string{
-				{"-sS", "-i", srv.URL + "/list"},
-				{"-sS", "-i", srv.URL + "/diff-v1"},
-				{"-sS", "-i", srv.URL + "/diff-v2"},
-				{"-sS", "-i", srv.URL + "/blob"},
-				{"-sS", "-i", srv.URL + "/list"},
+				{"-sS", srv.URL + "/list"},
+				{"-sS", srv.URL + "/diff-v1"},
+				{"-sS", srv.URL + "/diff-v2"},
+				{"-sS", srv.URL + "/blob"},
+				{"-sS", srv.URL + "/list"},
 			},
 			cliArgs: []string{"run", suiteFile},
 			mcpTool: "pulse_run",
-			mcpArgs: map[string]any{"file": suiteFile},
+			mcpArgs: map[string]any{"file": suiteRel},
 		},
 		{
-			name: "15. Realtime API monitoring (5× live, Cache-Control: no-cache)",
+			name: "16. Realtime API monitoring (5× live, Cache-Control: no-cache)",
 			curlArgs: [][]string{
-				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
-				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
-				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
-				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
-				{"-sS", "-i", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
+				{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"},
 			},
 			cliArgs: []string{"watch", srv.URL + "/realtime", "-n", "5", "-i", "0ms", "--no-cache"},
 		},
 	}
 
-	fmt.Println("## 2. Token Efficiency: `curl -i` vs `pulse` CLI vs `pulse mcp`")
+	fmt.Println("## 2. Token Efficiency: `curl -sS` (body-only) vs `pulse` CLI vs `pulse` MCP")
 	fmt.Println()
-	fmt.Println("| Scenario | `curl` tok | `pulse` CLI | `pulse` MCP | CLI Saved | MCP Saved |")
+	fmt.Println("| Scenario | `curl -sS` tok | `pulse` CLI | `pulse` MCP | CLI Saved | MCP Saved |")
 	fmt.Println("|---|---:|---:|---:|---:|---:|")
 
-	var totalCurl, totalCLI, totalMCP int
+	var totalCurl, totalCurlWithHeaders, totalCLI, totalMCP int
+	var listSavingsCLI int
 	for _, sc := range scenarios {
 		if sc.setup != nil {
 			sc.setup()
 		}
-		var curlOut strings.Builder
+		var curlOut, curlHdrOut strings.Builder
 		for _, ca := range sc.curlArgs {
 			out, err := runCmd("curl", ca, cliEnv)
 			if err != nil {
 				fatalf("curl failed on %s: %v", sc.name, err)
 			}
 			curlOut.WriteString(out)
+			withI := append([]string{"-i"}, ca...)
+			outI, err := runCmd("curl", withI, cliEnv)
+			if err == nil {
+				curlHdrOut.WriteString(outI)
+			}
 		}
 		cliOut, err := runCmd(absPulse, sc.cliArgs, cliEnv)
 		if err != nil {
@@ -309,7 +379,7 @@ func main() {
 				fatalf("pulse MCP failed on %s: %v", sc.name, err)
 			}
 		} else {
-			// Scenario 15 MCP: 5 live Cache-Control: no-cache polls (1st summary + 4 live semantic diffs)
+			// Scenario 16 MCP: 5 live Cache-Control: no-cache polls (1st summary + 4 live semantic diffs)
 			var mb strings.Builder
 			for p := 0; p < 5; p++ {
 				mArgs := map[string]any{
@@ -331,11 +401,16 @@ func main() {
 		}
 
 		ct := shrink.EstimateTokens(curlOut.String())
+		ctI := shrink.EstimateTokens(curlHdrOut.String())
 		pt := shrink.EstimateTokens(cliOut)
 		mt := shrink.EstimateTokens(mcpOut)
 		totalCurl += ct
+		totalCurlWithHeaders += ctI
 		totalCLI += pt
 		totalMCP += mt
+		if strings.HasPrefix(sc.name, "1. REST list") {
+			listSavingsCLI = ct - pt
+		}
 
 		cliSaved := (1.0 - float64(pt)/float64(ct)) * 100
 		mcpSaved := (1.0 - float64(mt)/float64(ct)) * 100
@@ -345,13 +420,19 @@ func main() {
 
 	totCLISaved := (1.0 - float64(totalCLI)/float64(totalCurl)) * 100
 	totMCPSaved := (1.0 - float64(totalMCP)/float64(totalCurl)) * 100
-	fmt.Printf("| **TOTAL (%d scenarios)** | **%d** | **%d** | **%d** | **%.1f%%** | **%.1f%%** |\n",
+	fmt.Printf("| **TOTAL (%d scenarios, vs `curl -sS`)** | **%d** | **%d** | **%d** | **%.1f%%** | **%.1f%%** |\n",
 		len(scenarios), totalCurl, totalCLI, totalMCP, totCLISaved, totMCPSaved)
+	if totalCurlWithHeaders > 0 {
+		fmt.Printf("\n*Reference: against `curl -sS -i` (with response headers), total curl baseline is **%d tokens** (CLI saved **%.1f%%**, MCP saved **%.1f%%**).*\n",
+			totalCurlWithHeaders,
+			(1.0-float64(totalCLI)/float64(totalCurlWithHeaders))*100,
+			(1.0-float64(totalMCP)/float64(totalCurlWithHeaders))*100)
+	}
 	fmt.Println()
 
-	fmt.Println("## 3. Honest Comparison: `curl | jq` vs `pulse`")
+	fmt.Println("## 3. Honest Comparison: `curl | jq -c` vs `pulse` (JSON-only)")
 	fmt.Println()
-	fmt.Println("| Scenario | `curl \\| jq` (compact `-c`) | `pulse` | Saved vs `jq` | Why |")
+	fmt.Println("| JSON Scenario | `curl \\| jq -c` | `pulse` | Saved vs `jq -c` | Why |")
 	fmt.Println("|---|---:|---:|---:|---|")
 
 	type jqCase struct {
@@ -362,14 +443,12 @@ func main() {
 	}
 	var jqCases []jqCase
 
-	// Case A: Unknown REST list — discover schema + 2 sample rows
-	// Realistic curl|jq requires probing keys + first item + slice (2-3 requests); pulse does it in 1 call + caches.
-	listRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/list"}, cliEnv)
+	// Case A: Unknown REST list — discover schema + 2 sample rows (strict compact `jq -c`, fresh Pulse cache!)
+	listRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/list"}, jqEnv)
 	var listObj map[string]any
 	_ = json.Unmarshal([]byte(listRaw), &listObj)
 	var jqDiscover strings.Builder
-	topKeys := sortedMapKeys(listObj)
-	kb, _ := json.Marshal(topKeys)
+	kb, _ := json.Marshal(sortedMapKeys(listObj))
 	jqDiscover.Write(kb)
 	jqDiscover.WriteByte('\n')
 	if items, ok := listObj["items"].([]any); ok && len(items) >= 2 {
@@ -378,14 +457,14 @@ func main() {
 			jqDiscover.Write(ik)
 			jqDiscover.WriteByte('\n')
 		}
-		s2, _ := json.MarshalIndent(items[:2], "", "  ")
+		s2, _ := json.Marshal(items[:2]) // strictly compact `jq -c`, never pretty-printed!
 		jqDiscover.Write(s2)
 	}
-	pulseListOut, _ := runCmd(absPulse, []string{"get", srv.URL + "/list"}, cliEnv)
+	pulseListFreshOut, _ := runCmd(absPulse, []string{"get", srv.URL + "/list"}, jqEnv)
 	jqCases = append(jqCases, jqCase{
 		name:  "Unknown REST list (discover + sample)",
 		jqTok: shrink.EstimateTokens(jqDiscover.String()),
-		pTok:  shrink.EstimateTokens(pulseListOut),
+		pTok:  shrink.EstimateTokens(pulseListFreshOut),
 		why:   "1 req + schema + local cache vs 3 probe calls",
 	})
 
@@ -402,8 +481,8 @@ func main() {
 			}
 		}
 	}
-	jqPickBytes, _ := json.Marshal(jqPickRows) // best-case minified `jq -c`
-	pulsePickOut, _ := runCmd(absPulse, []string{"inspect", "@last", "--pick", ".items[0:10].{id,name,status}"}, cliEnv)
+	jqPickBytes, _ := json.Marshal(jqPickRows)
+	pulsePickOut, _ := runCmd(absPulse, []string{"inspect", "@last", "--pick", ".items[0:10].{id,name,status}"}, jqEnv)
 	jqCases = append(jqCases, jqCase{
 		name:  "Pick 10 rows `{id,name,status}`",
 		jqTok: shrink.EstimateTokens(string(jqPickBytes)),
@@ -411,28 +490,39 @@ func main() {
 		why:   "Offline 0ms + table format (no repeated keys/braces)",
 	})
 
-	// Case C: JSON with 40KB base64 blob + JWT
-	blobRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/blob"}, cliEnv)
-	pulseBlobOut, _ := runCmd(absPulse, []string{"get", srv.URL + "/blob"}, cliEnv)
+	// Case C: Dynamic-key JSON map (50 IDs) — `jq -c 'to_entries | .[0:2]'` + keys list vs Pulse `map[50]{...}`
+	mapRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/map"}, jqEnv)
+	var mapObj map[string]any
+	_ = json.Unmarshal([]byte(mapRaw), &mapObj)
+	mapKeys := sortedMapKeys(mapObj)
+	var jqMap strings.Builder
+	mkb, _ := json.Marshal(mapKeys)
+	jqMap.Write(mkb)
+	jqMap.WriteByte('\n')
+	if len(mapKeys) >= 2 {
+		s2, _ := json.Marshal(map[string]any{mapKeys[0]: mapObj[mapKeys[0]], mapKeys[1]: mapObj[mapKeys[1]]})
+		jqMap.Write(s2)
+	}
+	pulseMapOut, _ := runCmd(absPulse, []string{"get", srv.URL + "/map"}, jqEnv)
+	jqCases = append(jqCases, jqCase{
+		name:  "Dynamic-key JSON map (50 IDs)",
+		jqTok: shrink.EstimateTokens(jqMap.String()),
+		pTok:  shrink.EstimateTokens(pulseMapOut),
+		why:   "Pulse collapses homogeneous map into `map[50]{...}`",
+	})
+
+	// Case D: JSON with 40KB base64 blob + JWT (`jq -c .` preserves raw base64/JWT unless manually stripped)
+	blobRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/blob"}, jqEnv)
+	pulseBlobOut, _ := runCmd(absPulse, []string{"get", srv.URL + "/blob"}, jqEnv)
 	jqCases = append(jqCases, jqCase{
 		name:  "JSON with 40KB base64 + JWT",
 		jqTok: shrink.EstimateTokens(blobRaw),
 		pTok:  shrink.EstimateTokens(pulseBlobOut),
-		why:   "`jq` dumps raw base64 & JWT; Pulse folds + redacts",
-	})
-
-	// Case D: HTML catalog scraping (--dom)
-	htmlRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/html-catalog"}, cliEnv)
-	pulseDOMOut, _ := runCmd(absPulse, []string{"get", "--dom", srv.URL + "/html-catalog"}, cliEnv)
-	jqCases = append(jqCases, jqCase{
-		name:  "HTML catalog scraping (48 cards)",
-		jqTok: shrink.EstimateTokens(htmlRaw),
-		pTok:  shrink.EstimateTokens(pulseDOMOut),
-		why:   "`jq` cannot parse HTML; Pulse `--dom` extracts structure",
+		why:   "`jq -c` dumps raw base64 & JWT; Pulse folds + redacts",
 	})
 
 	// Case E: OpenAPI 3.0 search for "orders"
-	oaRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/openapi.json"}, cliEnv)
+	oaRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/openapi.json"}, jqEnv)
 	var oaDoc map[string]any
 	_ = json.Unmarshal([]byte(oaRaw), &oaDoc)
 	oaFiltered := make(map[string]any)
@@ -444,7 +534,7 @@ func main() {
 		}
 	}
 	jqOABytes, _ := json.Marshal(oaFiltered)
-	pulseSpecOut, _ := runCmd(absPulse, []string{"spec", srv.URL + "/openapi.json", "--grep", "orders"}, cliEnv)
+	pulseSpecOut, _ := runCmd(absPulse, []string{"spec", srv.URL + "/openapi.json", "--grep", "orders"}, jqEnv)
 	jqCases = append(jqCases, jqCase{
 		name:  "OpenAPI filter (`orders` routes)",
 		jqTok: shrink.EstimateTokens(string(jqOABytes)),
@@ -456,10 +546,9 @@ func main() {
 	var jqRT strings.Builder
 	var pulseNoCacheRT strings.Builder
 	for p := 0; p < 5; p++ {
-		rtRaw, _ := runCmd("curl", []string{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"}, cliEnv)
+		rtRaw, _ := runCmd("curl", []string{"-sS", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"}, jqEnv)
 		var rtObj map[string]any
 		_ = json.Unmarshal([]byte(rtRaw), &rtObj)
-		// Even with compact jq picking only top metrics + first 5 workers per live tick:
 		var workersSubset []any
 		if ws, ok := rtObj["workers"].([]any); ok {
 			if len(ws) > 5 {
@@ -477,11 +566,11 @@ func main() {
 		jqRT.Write(jb)
 		jqRT.WriteByte('\n')
 
-		pOut, _ := runCmd(absPulse, []string{"get", "--no-cache", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"}, cliEnv)
+		pOut, _ := runCmd(absPulse, []string{"get", "--no-cache", "-H", "Cache-Control: no-cache", srv.URL + "/realtime"}, jqEnv)
 		pulseNoCacheRT.WriteString(pOut)
 		pulseNoCacheRT.WriteByte('\n')
 	}
-	pulseWatchRT, _ := runCmd(absPulse, []string{"watch", srv.URL + "/realtime", "-n", "5", "-i", "0ms", "--no-cache"}, cliEnv)
+	pulseWatchRT, _ := runCmd(absPulse, []string{"watch", srv.URL + "/realtime", "-n", "5", "-i", "0ms", "--no-cache"}, jqEnv)
 	jqCases = append(jqCases, jqCase{
 		name:  "Realtime monitoring (5× live, `no-cache`)",
 		jqTok: shrink.EstimateTokens(jqRT.String()),
@@ -497,13 +586,30 @@ func main() {
 		fmt.Printf("| %s | %d | **%d** | **%.1f%%** | %s |\n", c.name, c.jqTok, c.pTok, saved, c.why)
 	}
 	totJQSaved := (1.0 - float64(sumJP)/float64(sumJQ)) * 100
-	fmt.Printf("| **TOTAL (`curl \\| jq` vs `pulse`)** | **%d** | **%d** | **%.1f%%** | |\n", sumJQ, sumJP, totJQSaved)
+	fmt.Printf("| **TOTAL (JSON-only `curl \\| jq -c` vs `pulse`)** | **%d** | **%d** | **%.1f%%** | |\n", sumJQ, sumJP, totJQSaved)
+
+	// HTML is reported separately (never mixed into the jq JSON total).
+	htmlRaw, _ := runCmd("curl", []string{"-sS", srv.URL + "/html-catalog"}, jqEnv)
+	pulseDOMOut, _ := runCmd(absPulse, []string{"get", "--dom", srv.URL + "/html-catalog"}, jqEnv)
+	htmlCurlTok := shrink.EstimateTokens(htmlRaw)
+	htmlPulseTok := shrink.EstimateTokens(pulseDOMOut)
+	fmt.Printf("\n*Non-JSON (HTML — `jq` N/A): 48-card catalog `curl -sS` = **%d tok** → `pulse --dom` = **%d tok** (**%.1f%%** saved).*\n",
+		htmlCurlTok, htmlPulseTok, (1.0-float64(htmlPulseTok)/float64(htmlCurlTok))*100)
 	fmt.Println()
 
-	fmt.Println("## 4. One-Time Session Discovery Overhead (CLI vs MCP)")
+	helpTok := shrink.EstimateTokens(helpAgentOut)
+	helpFullTok := shrink.EstimateTokens(helpAgentFullOut)
+	mcpCoreTok := shrink.EstimateTokens(toolsListRaw)
+	mcpAllTok := shrink.EstimateTokens(toolsListAllRaw)
+
+	fmt.Println("## 4. One-Time Session Discovery Overhead & Break-Even")
 	fmt.Println()
-	fmt.Printf("- `pulse --help-agent` (CLI cheatsheet): **%d tokens**\n", shrink.EstimateTokens(helpAgentOut))
-	fmt.Printf("- `pulse mcp` (`tools/list` schema for 8 tools): **%d tokens** (loaded once per session, zero bash/shell-quoting retries)\n", shrink.EstimateTokens(toolsListRaw))
+	fmt.Printf("- `pulse --help-agent` (compact CLI cheatsheet): **%d tokens** (`--help-agent=full`: %d tokens)\n", helpTok, helpFullTok)
+	fmt.Printf("- `pulse mcp` (`tools/list`, default 6 core tools): **%d tokens** (`--all-tools`, 8 tools: %d tokens)\n", mcpCoreTok, mcpAllTok)
+	if listSavingsCLI > 0 {
+		fmt.Printf("- Break-even vs bare `curl -sS`: **1 call** on a typical 100-item JSON API (saves ~%d tok/call, paying off MCP schema %d tok immediately); on tiny `{\"ok\":true}` responses, bare `curl -sS` is cheaper unless caching/redaction is needed.\n",
+			listSavingsCLI, mcpCoreTok)
+	}
 
 	if totCLISaved < 85.0 || totMCPSaved < 85.0 {
 		failures = append(failures, fmt.Sprintf("total token savings below 85%% (cli=%.1f%% mcp=%.1f%%)", totCLISaved, totMCPSaved))
@@ -527,8 +633,10 @@ type mcpClient struct {
 	nextID int
 }
 
-func startMCPSubprocess(pulseBin string, env []string) (*mcpClient, error) {
-	cmd := exec.Command(pulseBin, "mcp")
+func startMCPSubprocess(pulseBin, workDir string, env []string, extraArgs []string) (*mcpClient, error) {
+	args := append([]string{"mcp"}, extraArgs...)
+	cmd := exec.Command(pulseBin, args...)
+	cmd.Dir = workDir
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -591,6 +699,13 @@ func (c *mcpClient) CallTool(name string, args map[string]any) (string, error) {
 	if resp.Error != nil {
 		return "", fmt.Errorf("rpc error: %s", resp.Error.Message)
 	}
+	if resp.Result.IsError {
+		msg := "unknown tool error"
+		if len(resp.Result.Content) > 0 {
+			msg = resp.Result.Content[0].Text
+		}
+		return "", fmt.Errorf("tool %s returned error: %s", name, msg)
+	}
 	if len(resp.Result.Content) == 0 {
 		return "", nil
 	}
@@ -638,6 +753,21 @@ func startFixtureServer() *httptest.Server {
 		"next_cursor": "cur_page_2",
 		"items":       listItems,
 	})
+
+	// Dynamic-key JSON map (e.g. Firebase/Redis/Stripe-like ID-keyed object)
+	dynMap := make(map[string]any, 50)
+	for i := 1; i <= 50; i++ {
+		dynMap[fmt.Sprintf("usr_%03d", i)] = map[string]any{
+			"name":        fmt.Sprintf("Operator %d", i),
+			"role":        statuses[i%len(statuses)],
+			"region":      "eu-central-1",
+			"quota_used":  100 + i*7,
+			"quota_limit": 5000,
+			"active":      i%4 != 0,
+			"updated_at":  "2026-12-28T09:15:00Z",
+		}
+	}
+	mapBody, _ := json.Marshal(dynMap)
 
 	blobBody, _ := json.Marshal(map[string]any{
 		"id":           "usr_99",
@@ -738,9 +868,15 @@ func startFixtureServer() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		addNoisyHeaders(w)
 		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/list":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(listBody)
+		case "/map":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(mapBody)
 		case "/blob":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(blobBody)

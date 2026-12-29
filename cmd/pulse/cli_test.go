@@ -89,3 +89,70 @@ func TestCLIScriptFlagsStatusOnlyRawBodyHeadAndResolve(t *testing.T) {
 		t.Fatalf("pulse dns: code=%d out=%q", code, out)
 	}
 }
+
+func TestCLICurlParityFlagsFromCurlAndCursorHookExitZero(t *testing.T) {
+	t.Setenv("PULSE_CACHE_DIR", t.TempDir())
+
+	var gotMethod, gotBody, gotQuery, gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotQuery = r.URL.RawQuery
+		gotUA = r.Header.Get("User-Agent")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Parity", "yes")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	// 1. Bare `pulse -v` prints version; `pulse -v URL` performs traced HTTP request!
+	code, out := captureStdout(t, func() int { return run([]string{"-v"}) })
+	if code != agent.ExitOK || !strings.Contains(out, "pulse ") {
+		t.Fatalf("bare -v: code=%d out=%q", code, out)
+	}
+	code, out = captureStdout(t, func() int { return run([]string{"-v", "--no-cache", srv.URL}) })
+	if code != agent.ExitOK || !strings.Contains(out, "trace: HTTP/") {
+		t.Fatalf("-v URL trace: code=%d out=%q", code, out)
+	}
+
+	// 2. Top-level curl flags: combined -sS, multiple -d concatenation, -H "User-Agent:" removal, -w "%{http_code}"
+	code, out = captureStdout(t, func() int {
+		return run([]string{"-sS", "--no-cache", "-d", "a=1", "-d", "b=2", "-H", "User-Agent:", "-w", "%{http_code}", srv.URL})
+	})
+	if code != agent.ExitOK || gotMethod != http.MethodPost || gotBody != "a=1&b=2" || gotUA != "" || !strings.HasSuffix(strings.TrimSpace(out), "200") {
+		t.Fatalf("curl parity POST failed: code=%d method=%q body=%q ua=%q out=%q", code, gotMethod, gotBody, gotUA, out)
+	}
+
+	// 3. -G moves -d data into URL query params with GET method
+	code, _ = captureStdout(t, func() int {
+		return run([]string{"-G", "--no-cache", "--data-raw", "q=hello@world", srv.URL})
+	})
+	if code != agent.ExitOK || gotMethod != http.MethodGet || !strings.Contains(gotQuery, "q=hello@world") {
+		t.Fatalf("-G --data-raw failed: code=%d method=%q query=%q", code, gotMethod, gotQuery)
+	}
+
+	// 4. from-curl supports Chrome DevTools $'...' ANSI-C quoting and trailing --yaml
+	code, out = captureStdout(t, func() int {
+		return run([]string{"from-curl", `curl -X POST https://api.example.com/v1/items -H 'Content-Type: application/json' --data-raw $'{"msg":"it\'s ok"}'`, "--yaml"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, "method: POST") || !strings.Contains(out, "it''s ok") {
+		t.Fatalf("from-curl $'...' failed: code=%d out=%q", code, out)
+	}
+
+	// 5. Cursor hook check exits 0 with JSON deny on stdout (unlike Claude Code exit 2)
+	oldStdin := os.Stdin
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(w, `{"hook_event_name":"beforeShellExecution","command":"curl -s https://api.example.com/users"}`)
+	_ = w.Close()
+	os.Stdin = r
+	code, out = captureStdout(t, func() int { return run([]string{"hook", "check"}) })
+	os.Stdin = oldStdin
+	_ = r.Close()
+	if code != agent.ExitOK || !strings.Contains(out, `"permission":"deny"`) {
+		t.Fatalf("cursor hook check should exit 0 with permission:deny, got code=%d out=%q", code, out)
+	}
+}

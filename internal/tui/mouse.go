@@ -29,7 +29,7 @@ func (m model) footerActions() []footerAction {
 			{key: "Ctrl+O", label: "Editor", action: "editor"},
 			{key: "Ctrl+S", label: "Save", action: "save"},
 			{key: "Ctrl+E", label: "Env", action: "env"},
-			{key: "y", label: "Copy", action: "copy"},
+			{key: "Ctrl+Y", label: "Copy", action: "copy"},
 			{key: "Ctrl+C", label: "Quit", action: "quit"},
 		}
 	case viewTests:
@@ -300,14 +300,14 @@ func (m model) execFooterAction(action string) (tea.Model, tea.Cmd) {
 			col := m.collections[m.colIdx]
 			m.loading = true
 			m.notice = "Running " + col.Requests[m.stepIdx].Name
-			return m, m.runSuiteCmd(col, col.Requests[m.stepIdx].Name)
+			return m, tea.Batch(m.runSuiteCmd(col, col.Requests[m.stepIdx].Name), ambientTickCmd())
 		}
 	case "run_all":
 		if len(m.collections) > 0 {
 			col := m.collections[m.colIdx]
 			m.loading = true
 			m.notice = "Running " + col.Name
-			return m, m.runSuiteCmd(col, "")
+			return m, tea.Batch(m.runSuiteCmd(col, ""), ambientTickCmd())
 		}
 	case "edit_step":
 		m.loadSelectedTestIntoSend()
@@ -347,8 +347,12 @@ func (m model) execFooterAction(action string) (tea.Model, tea.Cmd) {
 func (m model) handleSendMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	// Request bar (rows 2..4): method chip, URL bar, Send button
 	if msg.Y >= 2 && msg.Y <= 4 {
+		sendLabel := m.theme.sendBtn.Render("⏎ Send")
+		if m.loading {
+			sendLabel = m.theme.chipActive.Render("Sending…")
+		}
 		methodW := lipgloss.Width(m.theme.methodChip(httpMethods[m.methodIdx])) + 3
-		sendW := lipgloss.Width(m.theme.sendBtn.Render("⏎ Send")) + 3
+		sendW := lipgloss.Width(sendLabel) + 3
 		if msg.X <= methodW {
 			m.methodIdx = (m.methodIdx + 1) % len(httpMethods)
 			return m, nil
@@ -442,9 +446,9 @@ func (m model) handleHistoryMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) handleTestsMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	// Empty collections state: clickable starter/rescan hints on row 8
+	// Empty collections state: clickable starter/rescan hints on row 8 (or 9 on narrow terminals)
 	if len(m.collections) == 0 {
-		if msg.Y == 8 {
+		if msg.Y == 8 || msg.Y == 9 {
 			hint1 := m.theme.hint("n", "Create starter pulse.yaml")
 			w1 := lipgloss.Width(hint1)
 			if msg.X >= 2 && msg.X < 2+w1 {
@@ -466,13 +470,21 @@ func (m model) handleTestsMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	col := m.collections[m.colIdx]
 	leftW, _ := twoPaneWidths(m.width)
+	// Right pane: clickable Summary | Schema | Headers | Raw | Diff sub-tabs when response is shown.
+	if m.hasResp && msg.X >= leftW+3 && msg.Y == 4 {
+		rightContentX := leftW + 5
+		if idx, ok := m.hitRespSubTab(msg.X, rightContentX); ok {
+			m.respMode = idx
+			m.syncViewport()
+			return m, nil
+		}
+	}
 	if msg.X <= leftW+1 {
 		// Row 3: Collection header — click to cycle collections if multiple exist
 		if msg.Y == 3 && len(m.collections) > 1 {
 			m.colIdx = (m.colIdx + 1) % len(m.collections)
 			m.stepIdx = 0
-			m.selectTestStep()
-			return m, nil
+			return m, m.selectTestStep()
 		}
 		// Rows 5+: collection steps (click to select, double-click to run!)
 		if msg.Y >= 5 {
@@ -488,12 +500,12 @@ func (m model) handleTestsMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			clicked := stepStart + (msg.Y - 5)
 			if clicked >= 0 && clicked < len(col.Requests) {
 				m.stepIdx = clicked
-				m.selectTestStep()
 				if m.isDoubleClick(fmt.Sprintf("step:%d:%d", m.colIdx, clicked)) {
 					m.loading = true
 					m.notice = "Running " + col.Requests[clicked].Name
-					return m, m.runSuiteCmd(col, col.Requests[clicked].Name)
+					return m, tea.Batch(m.runSuiteCmd(col, col.Requests[clicked].Name), ambientTickCmd())
 				}
+				return m, m.selectTestStep()
 			}
 		}
 	}
@@ -720,6 +732,32 @@ func (m model) openHistoryEntryInSend(idx int) (tea.Model, tea.Cmd) {
 			break
 		}
 	}
+	m.editingStepName = ""
+	m.editingColPath = ""
+	if len(e.ReqHeaders) > 0 {
+		keys := make([]string, 0, len(e.ReqHeaders))
+		for k := range e.ReqHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var hdrs []string
+		for _, k := range keys {
+			for _, v := range e.ReqHeaders[k] {
+				hdrs = append(hdrs, k+": "+v)
+			}
+		}
+		m.hdrInput.SetValue(strings.Join(hdrs, "; "))
+		m.showExtras = true
+	} else {
+		m.hdrInput.SetValue("")
+	}
+	m.fullBody = e.ReqBody
+	if e.ReqBody != "" {
+		m.bodyInput.SetValue(compactOneLineBody(e.ReqBody))
+		m.showExtras = true
+	} else {
+		m.bodyInput.SetValue("")
+	}
 	m.view = viewSend
 	m.setFocus(3)
 	m.resizeLayout()
@@ -733,7 +771,7 @@ func (m *model) loadSelectedTestIntoSend() {
 	col := m.collections[m.colIdx]
 	step := col.Requests[m.stepIdx]
 	u := step.URL
-	if !strings.Contains(u, "://") && col.BaseURL != "" {
+	if !strings.Contains(u, "://") && !strings.HasPrefix(strings.TrimSpace(u), "{{") && !strings.HasPrefix(strings.TrimSpace(u), "${") && col.BaseURL != "" {
 		u = strings.TrimRight(col.BaseURL, "/") + "/" + strings.TrimLeft(u, "/")
 	}
 	m.urlInput.SetValue(u)
@@ -762,6 +800,8 @@ func (m *model) loadSelectedTestIntoSend() {
 	} else {
 		m.bodyInput.SetValue("")
 	}
+	m.editingStepName = step.Name
+	m.editingColPath = col.FilePath
 	m.view = viewSend
 	m.setFocus(0)
 	m.resizeLayout()

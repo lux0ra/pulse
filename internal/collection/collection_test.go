@@ -184,3 +184,166 @@ requests:
 		t.Fatalf("login step extracted secret leaked in cache file: %s", string(buf[:n]))
 	}
 }
+
+func TestCollectionDependsOnCookiesDynamicVarsTypedExtractAndAsserts(t *testing.T) {
+	var gotCookie, gotFormField, gotQueryPage, gotBasicAuth, gotUUID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Trace-ID", "tr-98765")
+		switch r.URL.Path {
+		case "/session":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "cookie_ok_123", Path: "/"})
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"created_id": 4096, "code": "ORD-42"})
+		case "/orders":
+			if c, err := r.Cookie("sid"); err == nil {
+				gotCookie = c.Value
+			}
+			gotQueryPage = r.URL.Query().Get("page")
+			gotUUID = r.Header.Get("X-Idempotency-Key")
+			if u, p, ok := r.BasicAuth(); ok {
+				gotBasicAuth = u + ":" + p
+			}
+			_ = r.ParseForm()
+			gotFormField = r.FormValue("item")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"order_id": 4096,
+				"status":   "confirmed",
+				"score":    87.5,
+				"tag":      "ORD-42",
+				"items":    []string{"a", "b"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "flow.pulse.yaml")
+	yamlContent := `name: Full Feature Flow
+base_url: ` + srv.URL + `
+cookies: true
+requests:
+  - name: init_session
+    method: POST
+    url: /session
+    extract:
+      created_id:
+        path: $.created_id
+        strict: true
+      ord_num:
+        path: $.code
+        regex: "ORD-([0-9]+)"
+    assert:
+      status: [200, 201]
+  - name: create_order
+    depends_on: [init_session]
+    method: POST
+    url: /orders
+    query:
+      page: "2"
+      ref: "{{ord_num}}"
+    basic_auth: "alice:secret123"
+    headers:
+      X-Idempotency-Key: "{{$uuid}}"
+      X-Ts: "{{$timestamp}}"
+      X-Iso: "{{$isoTimestamp}}"
+      X-Rand: "{{$randomInt}}"
+    urlencoded:
+      item: "widget-{{created_id}}"
+    assert:
+      status: [200, 201]
+      headers:
+        X-Trace-ID: ""
+      json:
+        - path: $.order_id
+          equals: "{{created_id}}"
+        - path: $.status
+          not_equals: failed
+          not_contains: err
+          matches: "^conf.*$"
+        - path: $.score
+          gt: 50
+          gte: 87.5
+          lt: 100
+          lte: 87.5
+        - path: $.items
+          min_length: 1
+          max_length: 3
+  - name: unrelated_step
+    method: GET
+    url: /should-not-run
+    assert:
+      status: 200
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	col, err := collection.Load(yamlPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	st, _ := store.Open(filepath.Join(dir, "cache"))
+
+	// Running with --only create_order MUST pull in depends_on init_session and skip unrelated_step!
+	rep, err := collection.Run(context.Background(), col, httpclient.NewClient(), st, collection.RunOptions{
+		Only: "create_order",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Total != 2 || rep.Passed != 2 || rep.Failed != 0 {
+		t.Fatalf("expected 2/2 passed (init_session + create_order), got %+v", rep)
+	}
+	if gotCookie != "cookie_ok_123" {
+		t.Fatalf("shared cookie jar did not send sid cookie: %q", gotCookie)
+	}
+	if gotFormField != "widget-4096" || gotQueryPage != "2" || gotBasicAuth != "alice:secret123" {
+		t.Fatalf("request params mismatch: form=%q page=%q auth=%q", gotFormField, gotQueryPage, gotBasicAuth)
+	}
+	if len(gotUUID) != 36 || strings.Contains(gotUUID, "{{") {
+		t.Fatalf("expected expanded UUIDv4, got %q", gotUUID)
+	}
+
+	// Verify WriteJUnit creates nested parent directories cleanly.
+	junitPath := filepath.Join(dir, "reports", "junit", "results.xml")
+	if err := collection.WriteJUnit(junitPath, []*collection.RunReport{rep}); err != nil {
+		t.Fatalf("WriteJUnit: %v", err)
+	}
+	jb, err := os.ReadFile(junitPath)
+	if err != nil || !strings.Contains(string(jb), `name="create_order"`) {
+		t.Fatalf("unexpected junit output: err=%v xml=%s", err, string(jb))
+	}
+
+	// Verify depends_on cycle returns an error.
+	cycleCol := &collection.Collection{
+		Name: "Cycle",
+		Requests: []collection.RequestSpec{
+			{Name: "a", Method: "GET", URL: srv.URL, DependsOn: []string{"b"}},
+			{Name: "b", Method: "GET", URL: srv.URL, DependsOn: []string{"a"}},
+		},
+	}
+	if _, err := collection.Run(context.Background(), cycleCol, httpclient.NewClient(), st, collection.RunOptions{Only: "a"}); err == nil || !strings.Contains(err.Error(), "cyclic") {
+		t.Fatalf("expected depends_on cycle error, got %v", err)
+	}
+
+	// Verify strict: true fails step when extract path is missing.
+	strictCol := &collection.Collection{
+		Name: "StrictExtract",
+		Requests: []collection.RequestSpec{
+			{
+				Name:   "missing",
+				Method: "POST",
+				URL:    srv.URL + "/session",
+				Extract: map[string]collection.ExtractSpec{
+					"nope": {Path: "$.does_not_exist", Strict: true},
+				},
+			},
+		},
+	}
+	srep, err := collection.Run(context.Background(), strictCol, httpclient.NewClient(), st, collection.RunOptions{})
+	if err != nil || srep.Failed != 1 {
+		t.Fatalf("expected strict extract failure, got rep=%+v err=%v", srep, err)
+	}
+}
