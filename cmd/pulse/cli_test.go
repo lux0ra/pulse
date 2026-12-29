@@ -155,4 +155,29 @@ func TestCLICurlParityFlagsFromCurlAndCursorHookExitZero(t *testing.T) {
 	if code != agent.ExitOK || !strings.Contains(out, `"permission":"deny"`) {
 		t.Fatalf("cursor hook check should exit 0 with permission:deny, got code=%d out=%q", code, out)
 	}
+
+	// 6. Passive update notification skip filter protects machine/agent/script invocations
+	for _, skip := range [][]string{
+		{"mcp"},
+		{"hook", "check"},
+		{"update", "--check"},
+		{"--version"},
+		{"--help-agent"},
+		{"get", "--raw-body", "https://example.com"},
+		{"get", "--status-only", "https://example.com"},
+		{"get", "-o", "-", "https://example.com"},
+	} {
+		if !shouldSkipUpdateNotice(skip) {
+			t.Fatalf("expected shouldSkipUpdateNotice(%v) == true", skip)
+		}
+	}
+	for _, allow := range [][]string{
+		{"get", "https://example.com"},
+		{"get", "-q", "page=1", "https://example.com"},
+		{"history"},
+	} {
+		if shouldSkipUpdateNotice(allow) {
+			t.Fatalf("expected shouldSkipUpdateNotice(%v) == false", allow)
+		}
+	}
 }

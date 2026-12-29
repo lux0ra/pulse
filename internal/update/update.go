@@ -48,6 +48,7 @@ type Options struct {
 	CheckOnly      bool
 	Force          bool
 	TargetPath     string // defaults to os.Executable()
+	CacheDir       string // optional cache dir to keep update-check.json in sync
 	APIBase        string // overridable in tests
 	DownloadBase   string // overridable in tests
 	GOOS           string // defaults to runtime.GOOS
@@ -106,6 +107,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if !getSemverRe().MatchString(latest) {
 		return nil, fmt.Errorf("invalid release version tag %q", latestTag)
 	}
+	recordCheckSuccess(opts.CacheDir, latest)
 	upToDate := compareSemver(cur, latest) >= 0
 
 	res := &Result{
@@ -208,6 +210,10 @@ func compareSemver(a, b string) int {
 }
 
 func fetchLatestTag(ctx context.Context, hc *http.Client, apiBase, curVer string) (string, error) {
+	return fetchLatestTagBounded(ctx, hc, apiBase, curVer, 1024*1024)
+}
+
+func fetchLatestTagBounded(ctx context.Context, hc *http.Client, apiBase, curVer string, maxBytes int64) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(apiBase, "/")+"/releases/latest", nil)
 	if err != nil {
 		return "", err
@@ -226,7 +232,7 @@ func fetchLatestTag(ctx context.Context, hc *http.Client, apiBase, curVer string
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBytes)).Decode(&payload); err != nil {
 		return "", fmt.Errorf("parse release metadata: %w", err)
 	}
 	if payload.TagName == "" {

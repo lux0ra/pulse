@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/lux0ra/pulse/internal/agent"
 	"github.com/lux0ra/pulse/internal/shrink"
 	"github.com/lux0ra/pulse/internal/store"
+	"github.com/lux0ra/pulse/internal/update"
 )
 
 var (
@@ -25,6 +27,81 @@ func main() {
 }
 
 func run(args []string) int {
+	finishUpdateNotice := startCLIUpdateCheck(args)
+	code := dispatchCLI(args)
+	finishUpdateNotice(code)
+	return code
+}
+
+func startCLIUpdateCheck(args []string) func(exitCode int) {
+	noop := func(int) {}
+	if len(args) == 0 || !isTerminal(os.Stderr) || update.NotifyDisabled() || shouldSkipUpdateNotice(args) {
+		return noop
+	}
+	cacheDir := store.DefaultDir()
+	cachedNotice, needsRefresh := update.ReadCachedNotice(version, cacheDir, time.Now())
+	if !needsRefresh {
+		if cachedNotice == nil {
+			return noop
+		}
+		return func(int) {
+			fmt.Fprintln(os.Stderr, "\n"+cachedNotice.String())
+		}
+	}
+
+	// Refresh in-process (never spawns detached child processes) concurrently with the command.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	doneCh := make(chan *update.Notice, 1)
+	go func() {
+		notice, _ := update.RefreshCache(ctx, update.Options{CurrentVersion: version}, cacheDir, time.Now())
+		doneCh <- notice
+	}()
+
+	return func(int) {
+		defer cancel()
+		notice := cachedNotice
+		select {
+		case fresh := <-doneCh:
+			if fresh != nil {
+				notice = fresh
+			}
+		case <-time.After(250 * time.Millisecond):
+			// Never stall interactive CLI on slow/offline networks.
+		}
+		if notice != nil {
+			fmt.Fprintln(os.Stderr, "\n"+notice.String())
+		}
+	}
+}
+
+func shouldSkipUpdateNotice(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	cmd := strings.ToLower(args[0])
+	switch cmd {
+	case "tui", "mcp", "hook", "hooks", "completion", "completions",
+		"update", "upgrade", "-v", "-V", "--version", "version",
+		"--help-agent", "--help-agent=full", "-h", "--help", "help":
+		return true
+	}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--raw-body", "--status-only", "--json", "--quiet", "-q":
+			// Note: -q is --query on requests, so only skip machine-output long flags below.
+			if args[i] != "-q" {
+				return true
+			}
+		case "-o", "--output":
+			if i+1 < len(args) && args[i+1] == "-" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dispatchCLI(args []string) int {
 	if len(args) == 0 {
 		if isTerminal(os.Stdin) && isTerminal(os.Stdout) {
 			if err := runTUI(version); err != nil {
@@ -277,5 +354,8 @@ REQUEST FLAGS:
 
 EXIT CODES:
   0  Success   2  Usage/Validation   3  Network/TLS   4  HTTP 4xx/5xx   5  Assert/Drift failed
+
+ENV:
+  PULSE_NO_UPDATE_CHECK=1       Disable interactive GitHub update checks (also respects DO_NOT_TRACK=1 and CI)
 `, version)
 }

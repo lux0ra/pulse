@@ -217,6 +217,7 @@ func cmdUpdate(args []string) int {
 		CurrentVersion: version,
 		CheckOnly:      checkOnly,
 		Force:          force,
+		CacheDir:       store.DefaultDir(),
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "update error:", err)

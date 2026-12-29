@@ -212,6 +212,7 @@ var defaultPaletteItems = []paletteItem{
 	{id: "clear_history", title: "Clear History", shortcut: "c", desc: "Delete cached responses (keeps token stats)"},
 	{id: "reset_stats", title: "Reset Token Stats", shortcut: "", desc: "Reset saved-token counter (keeps history)"},
 	{id: "clear_cache", title: "Clear Everything", shortcut: "", desc: "Delete both cached responses and token stats"},
+	{id: "check_update", title: "Check for Updates", shortcut: "", desc: "Check latest GitHub release (read-only)"},
 	{id: "quit", title: "Quit Pulse", shortcut: "Ctrl+C", desc: "Exit TUI"},
 }
 
@@ -388,6 +389,10 @@ func (m model) execPaletteAction(id string) (tea.Model, tea.Cmd) {
 			m.notice = "History and token stats cleared"
 		}
 		m.restoreFocus()
+	case "check_update":
+		m.notice = "Checking for updates…"
+		m.restoreFocus()
+		return m, m.checkUpdateCmd(true)
 	case "quit":
 		if m.cancelReq != nil {
 			m.cancelReq()

@@ -124,7 +124,7 @@ func renderTwoLineDotPulse(width, tick int) (string, string) {
 
 // renderWelcomeCanvas renders a calm, uncluttered welcome card with ASCII art and softly drifting
 // pink/purple particles in the empty space (shown ONLY before the first response arrives).
-func renderWelcomeCanvas(width, height, tick int, statsLine string) string {
+func renderWelcomeCanvas(width, height, tick int, statsLine, updateLine string) string {
 	if width < 20 {
 		width = 20
 	}
@@ -211,6 +211,9 @@ func renderWelcomeCanvas(width, height, tick int, statsLine string) string {
 	}
 	if statsLine != "" && lipgloss.Width(statsLine) <= width {
 		contentLines = append(contentLines, "", statsLine)
+	}
+	if updateLine != "" && lipgloss.Width(updateLine) <= width && len(contentLines)+2 <= height {
+		contentLines = append(contentLines, "", updateLine)
 	}
 
 	topPad := (height - len(contentLines)) / 2

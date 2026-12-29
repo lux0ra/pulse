@@ -13,6 +13,7 @@ import (
 	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/shrink"
 	"github.com/lux0ra/pulse/internal/store"
+	"github.com/lux0ra/pulse/internal/update"
 )
 
 func TestTUIAllViewsAndWelcomeArtRenderCleanly(t *testing.T) {
@@ -523,5 +524,28 @@ func TestTUIFullMouseInteractivityMatchesRenderedCoordinates(t *testing.T) {
 	m = updated.(model)
 	if m.showPalette {
 		t.Fatalf("clicking outside palette did not close it")
+	}
+}
+
+func TestTUIUpdateNotificationRendersWithoutBreakingLayout(t *testing.T) {
+	m := newModel("1.5.0")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	m = updated.(model)
+
+	updated, _ = m.Update(updateCheckMsg{
+		notice: &update.Notice{
+			CurrentVersion: "1.5.0",
+			LatestVersion:  "1.6.0",
+			Command:        "pulse update",
+		},
+	})
+	m = updated.(model)
+
+	plain := security.StripANSI(m.View())
+	if !strings.Contains(plain, "v1.6.0") || !strings.Contains(plain, "pulse update") {
+		t.Fatalf("expected update notice in TUI welcome/footer:\n%s", plain)
+	}
+	if lines := strings.Count(plain, "\n") + 1; lines != 30 {
+		t.Fatalf("expected exact 30-line frame with update banner, got %d", lines)
 	}
 }

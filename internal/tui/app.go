@@ -25,6 +25,7 @@ import (
 	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/shrink"
 	"github.com/lux0ra/pulse/internal/store"
+	"github.com/lux0ra/pulse/internal/update"
 )
 
 type viewMode int
@@ -66,6 +67,12 @@ type inspectDoneMsg struct {
 	diffText string
 	pickOut  string
 	err      error
+}
+
+type updateCheckMsg struct {
+	notice *update.Notice
+	manual bool
+	err    error
 }
 
 type model struct {
@@ -150,6 +157,9 @@ type model struct {
 	// Mouse double-click tracking
 	lastClickAt  time.Time
 	lastClickKey string
+
+	// Non-blocking read-only GitHub update notification
+	updateNotice *update.Notice
 }
 
 // Run launches Pulse's redesigned interactive TUI with mouse support.
@@ -276,7 +286,38 @@ func (m model) shouldTick() bool {
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, ambientTickCmd())
+	cmds := []tea.Cmd{textinput.Blink, ambientTickCmd()}
+	if m.interactive && !update.NotifyDisabled() {
+		cmds = append(cmds, m.checkUpdateCmd(false))
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m model) checkUpdateCmd(manual bool) tea.Cmd {
+	ver := m.version
+	cacheDir := store.DefaultDir()
+	if m.store != nil && m.store.Dir() != "" {
+		cacheDir = m.store.Dir()
+	}
+	return func() tea.Msg {
+		if !manual {
+			cached, needsRefresh := update.ReadCachedNotice(ver, cacheDir, time.Now())
+			if !needsRefresh {
+				return updateCheckMsg{notice: cached}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			fresh, err := update.RefreshCache(ctx, update.Options{CurrentVersion: ver}, cacheDir, time.Now())
+			if fresh != nil {
+				return updateCheckMsg{notice: fresh}
+			}
+			return updateCheckMsg{notice: cached, err: err}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		fresh, err := update.RefreshCache(ctx, update.Options{CurrentVersion: ver}, cacheDir, time.Now())
+		return updateCheckMsg{notice: fresh, manual: true, err: err}
+	}
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -288,6 +329,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Gently tick for subtle welcome particles or in-flight ECG pulse wave.
 		m.tick++
 		return m, ambientTickCmd()
+
+	case updateCheckMsg:
+		if msg.notice != nil {
+			m.updateNotice = msg.notice
+			if m.notice == "" || msg.manual {
+				m.notice = msg.notice.ShortString()
+			}
+		} else if msg.manual {
+			m.updateNotice = nil
+			if msg.err != nil {
+				m.notice = "Update check failed"
+			} else {
+				m.notice = "Up to date (v" + strings.TrimPrefix(m.version, "v") + ")"
+			}
+		}
+		return m, nil
 
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -1461,7 +1518,11 @@ func (m model) viewSendScreen(w, availH int) string {
 				m.stats.SavedPercent(),
 			))
 		}
-		welcome := renderWelcomeCanvas(w-4, canvasH, m.tick, statsLine)
+		var updateLine string
+		if m.updateNotice != nil {
+			updateLine = m.theme.infoBadge.Render(m.updateNotice.String())
+		}
+		welcome := renderWelcomeCanvas(w-4, canvasH, m.tick, statsLine, updateLine)
 		parts = append(parts, m.theme.card.Width(w-2).Render(welcome))
 		return lipgloss.JoinVertical(lipgloss.Left, parts...)
 	}
@@ -1689,6 +1750,8 @@ func (m model) viewFooter(w int) string {
 	right := ""
 	if m.notice != "" {
 		right = m.theme.muted.Render(m.notice)
+	} else if m.updateNotice != nil {
+		right = m.theme.highlight.Render(m.updateNotice.ShortString())
 	}
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 2 || right == "" {
