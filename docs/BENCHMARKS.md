@@ -19,16 +19,16 @@ make bench
 
 ---
 
-## 2. Reference Results (`darwin/arm64`, Go 1.27, v1.3.0)
+## 2. Reference Results (`darwin/arm64`, Go 1.27, v1.4.0)
 
 ### Footprint & Speed
 
 | Metric | Pulse | `curl` (macOS system) | Target |
 |---|---:|---:|---:|
-| Binary Size | **9.64 MB** (`no_tui`: 8.20 MB) | 650 KB *(+ OS shared libs)* | ≤ 15 MB |
-| Startup (median, 25 runs) | **4.26 ms** | 4.90 ms | ≤ 20 ms |
-| Peak RSS (regular JSON) | **11.36 MB** | ~8–12 MB on HTTPS | ≤ 20 MB |
-| Peak RSS (64 MB streaming JSON) | **18.22 MB** | — | ≤ 35 MB |
+| Binary Size | **9.87 MB** (`no_tui`: 8.43 MB) | 650 KB *(+ OS shared libs)* | ≤ 15 MB |
+| Startup (median, 25 runs) | **4.20 ms** | 4.66 ms | ≤ 20 ms |
+| Peak RSS (regular JSON) | **11.19 MB** | ~8–12 MB on HTTPS | ≤ 20 MB |
+| Peak RSS (64 MB streaming JSON) | **18.33 MB** | — | ≤ 35 MB |
 
 ### Token Comparison Across 14 Scenarios (`curl` vs `pulse`)
 
