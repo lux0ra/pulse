@@ -24,19 +24,19 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.4.0-18181b?style=flat-square" alt="Release: v1.4.0" />
+  <img src="https://img.shields.io/badge/release-v1.5.0-18181b?style=flat-square" alt="Release: v1.5.0" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-7%20AI%20Clients-18181b?style=flat-square" alt="MCP ready for 7 AI clients" />
 </p>
 
 <table align="center">
   <tr>
-    <th align="center"><code>−98.2%</code> vs <code>curl</code></th>
-    <th align="center"><code>−95.4%</code> vs <code>curl | jq</code></th>
-    <th align="center"><code>9.8 MB</code> · <code>4 ms</code> start</th>
+    <th align="center"><code>−98.0%</code> vs <code>curl -s</code></th>
+    <th align="center"><code>−91.6%</code> vs <code>curl | jq -c</code></th>
+    <th align="center"><code>10.2 MB</code> · <code>3.9 ms</code> start</th>
   </tr>
   <tr>
-    <td align="center">60× smaller context for AI agents</td>
+    <td align="center">50× smaller context for AI agents</td>
     <td align="center">7 MCP clients + <code>curl</code> hook</td>
     <td align="center">macOS · Linux · Windows (0 deps)</td>
   </tr>
@@ -159,39 +159,41 @@ pulse update                                # Self-update to the latest release
 <a id="benchmarks"></a>
 ## 📊 Benchmarks
 
-Real measurements (`make bench`) comparing `curl` vs `pulse` CLI vs `pulse mcp` on the same local test server:
+Real measurements (`make bench`) comparing bare `curl -sS` (body-only) vs `pulse` CLI vs `pulse mcp` on the same local test server:
 
-| Scenario | `curl` | `pulse` CLI | `pulse` MCP | Saved |
+| Scenario | `curl -sS` | `pulse` CLI | `pulse` MCP | Saved |
 |---|---:|---:|---:|---:|
-| REST list (100 objects, ~35 KB JSON) | 8,904 tok | **303 tok** | **303 tok** | **−96.6%** |
-| JSON with 40 KB base64 image + JWT | 14,139 tok | **123 tok** | **123 tok** | **−99.1%** |
-| HTML catalog for scraping (`--dom`, 48 cards, `curl -s`) | 12,830 tok | **231 tok** | **231 tok** | **−98.2%** |
-| HTML 500 error page (~20 KB) | 6,324 tok | **70 tok** | **70 tok** | **−98.9%** |
+| Tiny health JSON (`{"ok":true}`, worst-case) | 4 tok | **49 tok** | **49 tok** | −1125% |
+| REST list (100 objects, ~35 KB JSON) | 8,725 tok | **303 tok** | **303 tok** | **−96.5%** |
+| Dynamic-key JSON map (50 IDs, ~18 KB) | 2,486 tok | **188 tok** | **188 tok** | **−92.4%** |
+| JSON with 40 KB base64 image + JWT | 13,989 tok | **123 tok** | **123 tok** | **−99.1%** |
+| HTML catalog for scraping (`--dom`, 48 cards) | 12,830 tok | **239 tok** | **238 tok** | **−98.1%** |
+| HTML 500 error page (~20 KB) | 6,137 tok | **70 tok** | **70 tok** | **−98.9%** |
 | OpenAPI spec (30 endpoints) | 6,598 tok | **167 tok** | **167 tok** | **−97.5%** |
-| 4 URLs at once (`pulse batch`) | 28,365 tok | **187 tok** | **151 tok** | **−99.5%** |
-| Realtime API monitoring (5× live, `Cache-Control: no-cache`) | 10,638 tok | **402 tok** | **524 tok** | **−96.2%** |
-| 5-step API test suite (`pulse run`, all pass) | 31,293 tok | **8 tok** | **8 tok** | **−100.0%** |
-| **All 15 scenarios combined** | **149,880 tok** | **2,670 tok** | **2,753 tok** | **−98.2%** |
+| 4 URLs at once (`pulse batch`) | 27,762 tok | **187 tok** | **194 tok** | **−99.3%** |
+| Realtime API monitoring (5× live, `Cache-Control: no-cache`) | 9,637 tok | **425 tok** | **545 tok** | **−95.6%** |
+| 5-step API test suite (`pulse run`, all pass) | 30,542 tok | **8 tok** | **8 tok** | **−100.0%** |
+| **All 17 scenarios combined** | **147,884 tok** | **2,925 tok** | **3,048 tok** | **−98.0%** |
 
 ### Why not just `curl | jq`?
 
-Honest head-to-head comparison against best-case compact `curl | jq -c`:
+Honest JSON-only head-to-head comparison against best-case compact `curl | jq -c` (HTML excluded from the `jq` total):
 
-| Scenario | `curl \| jq -c` | `pulse` | Saved vs `jq` | Why |
+| JSON Scenario | `curl \| jq -c` | `pulse` | Saved vs `jq -c` | Why |
 |---|---:|---:|---:|---|
-| Unknown REST list (discover + sample) | 242 tok *(3 reqs)* | **258 tok** *(1 req)* | −6.6% | 1 call + schema + local cache vs 3 probe calls |
+| Unknown REST list (discover + sample) | 208 tok *(3 reqs)* | **303 tok** *(1 req)* | −45.7% | 1 call + schema + local cache vs 3 probe calls |
 | Pick 10 rows `{id,name,status}` | 173 tok | **138 tok** | **−20.2%** | Offline 0 ms + table format (no repeated keys) |
-| JSON with 40 KB base64 + JWT | 13,989 tok | **115 tok** | **−99.2%** | `jq` dumps raw base64/JWT; Pulse folds + redacts |
-| HTML catalog (48 cards) | 12,830 tok | **231 tok** | **−98.2%** | `jq` can't parse HTML; `--dom` extracts selectors |
+| Dynamic-key JSON map (50 IDs) | 256 tok | **188 tok** | **−26.6%** | Collapses homogeneous map into `map[50]{...}` |
+| JSON with 40 KB base64 + JWT | 13,989 tok | **123 tok** | **−99.1%** | `jq -c` dumps raw base64/JWT; Pulse folds + redacts |
 | OpenAPI filter (`orders` routes) | 316 tok | **167 tok** | **−47.2%** | Compact route+schema map vs raw OpenAPI JSON |
-| Realtime monitoring (5× live, `no-cache`) | 1,037 tok | **404 tok** | **−61.0%** | 5 live origin polls + exact per-tick diff |
-| **TOTAL (`curl \| jq` vs `pulse`)** | **28,587 tok** | **1,313 tok** | **−95.4%** | |
+| Realtime monitoring (5× live, `no-cache`) | 1,037 tok | **425 tok** | **−59.0%** | 5 live origin polls + exact per-tick diff |
+| **TOTAL (JSON-only `curl \| jq -c` vs `pulse`)** | **15,979 tok** | **1,344 tok** | **−91.6%** | |
 
-- **Binary size:** `9.87 MB` (`8.43 MB` without TUI)
-- **Startup:** `~4.2 ms` (faster than `curl` at `4.7 ms`)
-- **Memory:** `~11.2 MB` RAM on normal requests, `~18.3 MB` even when streaming a 64 MB file
+- **Binary size:** `10.26 MB` (`8.83 MB` without TUI)
+- **Startup & Localhost GET:** `~3.9 ms` startup / `~4.1 ms` localhost GET (faster than `curl` at `4.4 ms` / `4.8 ms`)
+- **Memory:** `~12.2 MB` RAM on normal cached requests, `~18.9 MB` even when streaming & caching a 64 MB file
 
-Full 15-scenario breakdown and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Full 17-scenario breakdown and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ---
 
@@ -199,9 +201,9 @@ Full 15-scenario breakdown and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS
 
 | | **Pulse** | `curl` | Postman / Bruno |
 |---|---|---|---|
-| **Saves AI tokens** | **✅ −98.2% (`−95.4%` vs `jq`)** | ❌ | ❌ |
+| **Saves AI tokens** | **✅ −98.0% (`−91.6%` vs `jq -c`)** | ❌ | ❌ |
 | **Built-in MCP + `curl` hook** | **✅ 7 AI clients** | ❌ | ❌ |
-| **Size & RAM** | **9.8 MB · 11 MB RAM** | 650 KB + OS libs | 200+ MB · 400+ MB RAM |
+| **Size & RAM** | **10.2 MB · 12 MB RAM** | 650 KB + OS libs | 200+ MB · 400+ MB RAM |
 | **Interactive UI** | **✅ Fast terminal UI** | ❌ | Heavy GUI |
 | **API test suites** | **✅ Simple YAML** | ❌ | ✅ |
 | **Auto-hides `.env` secrets** | **✅** | ❌ | Partial |

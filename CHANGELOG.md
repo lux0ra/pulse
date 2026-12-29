@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.5.0 — 2026-12-29
+
+Major security, `curl` & Postman parity, token diet, TUI polish, and honest benchmark release (0 new dependencies, 10.26 MB static binary, 3.94 ms startup).
+
+### Security & Storage Hardening
+- **Closed MCP sandbox bypasses (`internal/mcp`):** validated `form` `@file`/`<file` uploads and `pulse_run` YAML paths strictly inside the workspace (`validateMCPOutputPath`), isolated `pulse_run` from host `os.Environ()` by default (`ProjectEnvOnly`), and wrapped `pulse_batch` output in `<untrusted-body:nonce>`.
+- **Cross-process file locking (`internal/fsutil`):** unified atomic writes and OS advisory locking (`flock` / `LockFileEx`) across `store`, `snapshot`, `hook`, `mcp install`, and TUI YAML saving.
+- **Redactor & cache upgrades (`internal/security`, `internal/store`):** fixed PEM private key chunk-boundary lookahead (up to 4 KB), preserved `{{var}}` placeholders in `RedactURL`, tightened sensitive-key exceptions (`SESSION_ID`/`AWS_ACCESS_KEY_ID`), wrapped `pulse inspect --pretty` in `<untrusted-body:nonce>`, and switched CLI schema dedup to 32-bit hashes with 15-min TTL (plus session-scoped dedup in MCP).
+- **Safe read-only update notifications (`internal/update`, CLI & TUI):** checks GitHub Releases once per 24h in interactive TTYs / TUI only (strict semver validation against ANSI/terminal injection, symlink refusal, `0600` atomic cache, hard-coded local upgrade command, zero telemetry; skipped for MCP/scripts/CI and disabled via `PULSE_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1`).
+
+### Full `curl` & Protocol Parity
+- **Drop-in `curl` flags (`cmd/pulse`, `internal/http`):** top-level curl flag routing (`pulse -v URL`, `pulse -X POST ...`, combined `-sSLf`), `--` separator, multi-`-d` concatenation, `--data-raw`, `--data-binary`, streaming `-d @file` and `-F` multipart (`;type=`, `;filename=`, `<file`), `-G`, `-T`, `-r`/`-C` resume, `-O`, `-w` (`%{http_code}`, `%{json}`, etc.), `-D`, `-i`, `-A`, `-e`, `-H "Header:"` suppression, `--connect-timeout`, `-m`, `--retry-delay`, `-x`/`--socks5`/`--socks5-hostname`/`-U`/`--noproxy`, `--connect-to`, wildcard `--resolve`, `--tlsv1.2`/`--tlsv1.3`/`--tls-max`, `-n`/`--netrc`/`--netrc-file`, unlimited `-o` streaming & `-o /dev/null` / `-o -`, Netscape `cookies.txt` (`-b`/`-c`) via `publicsuffix`, raw RFC 1951 `deflate`, and `from-curl` ANSI-C `$'...'` quoting.
+- **Hardened `curl` hook (`internal/hook`):** fixed `-XPOST`/`-H"..."` bypasses, heredoc stripping, pipe/subshell detection, and Cursor `beforeShellExecution` `exit 0` JSON deny protocol.
+- **WebSocket, GraphQL, Load, Pagination:** fixed WS write-deadline/fragmentation cap/proxy CONNECT/Basic Auth, GraphQL subscriptions/interfaces/unions/custom scalars, load-test proxy support, and unredacted `Link: rel="next"` pagination (`--cursor-param`).
+
+### Token Efficiency, Collections & TUI
+- **Token diet (`internal/shrink`, `internal/agent`, `internal/mcp`):** collapsed homogeneous dynamic-key JSON maps (`map[N]{...}`) in both schema and sample, inlined short scalar arrays, eliminated 4xx/5xx error triple-redundancy, fixed ID-keyed array diff & timing-only diff equality, upgraded OpenAI/Anthropic/Gemini SSE extraction and `--dom` (`<title>`, `__NEXT_DATA__`, semantic classes), compressed `--help-agent` (`448 → 306 tok`), and slimmed default MCP `tools/list` to 6 core tools (`1,640 → 1,008 tok`, `--all-tools` for all 8).
+- **Postman-grade YAML collections (`internal/collection`, `internal/assert`):** added `depends_on` (cycle-checked with `--only`), shared `cookies: true` jar, `query`/`form`/`urlencoded`/`basic_auth`, dynamic vars (`{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`), typed variable chaining + regex/`strict` extraction, and new assert operators (`status: [200, 201]`, `not_equals`, `not_contains`, `matches`, `max_length`, `gt`/`gte`/`lt`/`lte`).
+- **TUI fixes (`internal/tui`):** eliminated idle 3.85 FPS CPU tick, fixed `--pick` on >64 KB responses, comment-preserving `yaml.Node` collection saving, system clipboard (`atotto/clipboard`) + OSC 52 fallback (`Ctrl+Y`), clickable sub-tabs in Tests, history replay with `ReqHeaders`/`ReqBody`, and non-blocking update notices.
+- **Honest benchmarks (`bench/main.go`, `docs/BENCHMARKS.md`):** baseline switched to body-only `curl -sS`, added worst-case `{"ok":true}` health endpoint, dynamic JSON map, both cached & uncached RSS gates, localhost GET latency, and strictly JSON-only `curl | jq -c` totals.
+
 ## v1.4.0 — 2026-12-29
 
 Full `curl` networking parity, offline `jq`-style array filtering, XML/CSV shrinking, and startup/streaming optimizations (0 new dependencies, 9.87 MB binary, 4.20 ms startup — faster than `curl`).
