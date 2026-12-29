@@ -11,6 +11,7 @@
 .env
 .env.local
 .env.*.local
+AGENTS.md
 
 # OS / Editor
 .DS_Store
