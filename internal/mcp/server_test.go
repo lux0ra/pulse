@@ -385,4 +385,10 @@ func TestMCPMetaAndRegexGrep(t *testing.T) {
 	if isErr || !strings.Contains(gtxt, "(2 matches)") {
 		t.Fatalf("pulse_inspect regex grep failed: isErr=%v txt=%s", isErr, gtxt)
 	}
+
+	cssArgs, _ := json.Marshal(map[string]any{"ref": "@last", "pick": "head link[rel=canonical], meta[property^=og:]"})
+	ctxt, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", cssArgs)
+	if isErr || !strings.Contains(ctxt, `rel="canonical"`) || !strings.Contains(ctxt, `property="og:url"`) {
+		t.Fatalf("pulse_inspect CSS pick failed: isErr=%v txt=%s", isErr, ctxt)
+	}
 }

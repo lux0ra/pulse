@@ -40,7 +40,7 @@ DATA & HEADERS:
   -A, --user-agent / -e, --referer  Set User-Agent or Referer header
 
 OUTPUT & SHRINKING:
-      --pick <expr>             JSON path/filter (e.g. .items[status=active][0:5].{id,name})
+      --pick <expr>             JSON filter, HTML CSS selector, or XML tag/path (e.g. 'loc', 'head link[rel=canonical]')
       --schema                  JSON schema only
       --dom                     Compact HTML DOM skeleton + <head> SEO/OG summary
       --meta                    Compact HTML <head> SEO/OG/canonical/robots/hreflang summary
@@ -90,7 +90,7 @@ EXAMPLES:
 Inspect a cached response offline in 0 ms (default ref: @last, or @prev, r_xxxxxx).
 
 FLAGS:
-      --pick <expr>             JSON path/filter (e.g. .items[status=ok][0:5].{id,name})
+      --pick <expr>             JSON filter, HTML CSS selector, or XML tag/path (e.g. 'url.{loc,lastmod}')
       --grep <pattern>          Streaming regex/substring search (RE2, supports a|b)
   -E, --regex                   Strict RE2 regex mode for --grep (errors on invalid syntax)
   -F, --fixed-strings           Literal substring mode for --grep (no regex metacharacters)

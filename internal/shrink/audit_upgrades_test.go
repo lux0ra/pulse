@@ -185,3 +185,76 @@ func TestGrepRegexAlternationAndHTMLMetaAndDOMHeadSEO(t *testing.T) {
 		t.Fatalf("expected non-HTML --meta error hint, got an=%+v err=%v", an, err)
 	}
 }
+
+func TestPickHTMLCSSAndPickXMLSitemapAndRSS(t *testing.T) {
+	htmlDoc := `<!doctype html><html><head>` +
+		`<title>Portfolio</title>` +
+		`<link rel="canonical" href="https://luxora.lol/">` +
+		`<meta name="robots" content="index, follow">` +
+		`<meta property="og:title" content="Luxora">` +
+		`<meta property="og:url" content="https://luxora.lol/">` +
+		`</head><body><main><h1>Hello</h1><p class="lead">Intro text</p>` +
+		`<ul class="products"><li><a class="product-link" href="/p/1">Alpha</a></li><li><a class="product-link" href="/p/2">Beta</a></li></ul>` +
+		`</main></body></html>`
+
+	// 1. Comma-separated CSS selectors with descendant + attribute match
+	got, err := PickHTML(strings.NewReader(htmlDoc), `head link[rel=canonical], head meta[name=robots]`)
+	if err != nil {
+		t.Fatalf("PickHTML failed: %v", err)
+	}
+	if !strings.Contains(got, `link [rel="canonical" href="https://luxora.lol/"]`) || !strings.Contains(got, `meta [name="robots" content="index, follow"]`) {
+		t.Fatalf("unexpected PickHTML canonical+robots:\n%s", got)
+	}
+
+	// 2. Prefix attribute selector + @attr / ::text extractors + combinators (>, +)
+	ogOut, err := PickHTML(strings.NewReader(htmlDoc), `meta[property^=og:]`)
+	if err != nil || !strings.Contains(ogOut, `og:title`) || !strings.Contains(ogOut, `og:url`) {
+		t.Fatalf("PickHTML og prefix failed: %v\n%s", err, ogOut)
+	}
+	hrefs, err := PickHTML(strings.NewReader(htmlDoc), `ul.products a.product-link@href`)
+	if err != nil || hrefs != "/p/1\n/p/2" {
+		t.Fatalf("PickHTML @href failed: %q (err=%v)", hrefs, err)
+	}
+	lead, err := PickHTML(strings.NewReader(htmlDoc), `main > h1 + p.lead::text`)
+	if err != nil || lead != "Intro text" {
+		t.Fatalf("PickHTML > and + ::text failed: %q (err=%v)", lead, err)
+	}
+
+	// 3. Analyze integrates PickHTML cleanly
+	anHTML, err := Analyze(store.EntryMeta{ContentType: "text/html"}, strings.NewReader(htmlDoc), Options{Pick: `link[rel=canonical]@href`})
+	if err != nil || anHTML.Picked != "https://luxora.lol/" {
+		t.Fatalf("Analyze HTML pick failed: an=%+v err=%v", anHTML, err)
+	}
+
+	// 4. XML sitemap projection: loc, url.loc, //loc, url.{loc,lastmod}, slices, and Atom link@href
+	sitemap := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` +
+		`<url><loc>https://luxora.lol/</loc><lastmod>2026-12-30</lastmod></url>` +
+		`<url><loc>https://luxora.lol/license/</loc><lastmod>2026-12-29</lastmod></url>` +
+		`<url><loc>https://luxora.lol/projects/</loc><lastmod>2026-12-28</lastmod></url>` +
+		`</urlset>`
+
+	locs, err := PickXML(strings.NewReader(sitemap), "loc")
+	if err != nil || strings.Count(locs, "https://luxora.lol/") != 3 {
+		t.Fatalf("PickXML loc failed: %q (err=%v)", locs, err)
+	}
+	locs2, err := PickXML(strings.NewReader(sitemap), ".url[0:2].loc")
+	if err != nil || locs2 != "https://luxora.lol/\nhttps://luxora.lol/license/" {
+		t.Fatalf("PickXML slice failed: %q (err=%v)", locs2, err)
+	}
+	tbl, err := PickXML(strings.NewReader(sitemap), "url.{loc,lastmod}")
+	if err != nil || !strings.Contains(tbl, "loc | lastmod") || !strings.Contains(tbl, "https://luxora.lol/license/ | 2026-12-29") {
+		t.Fatalf("PickXML table failed: %q (err=%v)", tbl, err)
+	}
+
+	atom := `<?xml version="1.0"?><feed><entry><title>Post 1</title><link rel="alternate" href="https://luxora.lol/p1"/></entry></feed>`
+	atomLink, err := PickXML(strings.NewReader(atom), "entry.link@href")
+	if err != nil || atomLink != "https://luxora.lol/p1" {
+		t.Fatalf("PickXML @href failed: %q (err=%v)", atomLink, err)
+	}
+
+	anXML, err := Analyze(store.EntryMeta{ContentType: "application/xml"}, strings.NewReader(sitemap), Options{Pick: "//loc"})
+	if err != nil || strings.Count(anXML.Picked, "https://luxora.lol/") != 3 {
+		t.Fatalf("Analyze XML pick failed: an=%+v err=%v", anXML, err)
+	}
+}

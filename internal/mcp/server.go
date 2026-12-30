@@ -846,7 +846,7 @@ func toolDefinitions(allTools bool) []map[string]any {
 					"headers":          map[string]any{"type": "object", "description": "Request headers"},
 					"body":             map[string]any{"type": "string", "description": "Request body"},
 					"form":             map[string]any{"type": "object", "description": "Multipart fields (@cwd_file to upload)"},
-					"pick":             map[string]any{"type": "string", "description": "JSON filter/pick e.g. .items[status=ok][0:5].{id,name}"},
+					"pick":             map[string]any{"type": "string", "description": "JSON filter, HTML CSS selector, or XML tag/path"},
 					"schema":           map[string]any{"type": "boolean", "description": "JSON schema only"},
 					"dom":              map[string]any{"type": "boolean", "description": "Compact HTML DOM skeleton + head SEO"},
 					"meta":             map[string]any{"type": "boolean", "description": "HTML head SEO/OG/canonical/robots"},
@@ -870,7 +870,7 @@ func toolDefinitions(allTools bool) []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"ref":        map[string]any{"type": "string", "description": "@last|@prev|r_xxxx"},
-					"pick":       map[string]any{"type": "string", "description": "JSON filter/pick e.g. .data[k=v][0:5].{id,name}"},
+					"pick":       map[string]any{"type": "string", "description": "JSON filter, HTML CSS selector, or XML tag/path"},
 					"grep":       map[string]any{"type": "string", "description": "RE2 regex or substring (e.g. a|b)"},
 					"schema":     map[string]any{"type": "boolean"},
 					"dom":        map[string]any{"type": "boolean"},

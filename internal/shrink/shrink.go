@@ -119,14 +119,23 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 			res.ErrorHint = fmt.Sprintf("meta error: --meta is only supported for HTML responses (got %s)", kind)
 			return res, nil
 		}
-		if opts.Pick != "" {
-			res.ErrorHint = fmt.Sprintf("pick error: --pick is only supported for JSON responses (got %s); use --grep or --dom", kind)
+		if opts.Pick != "" && kind != "html" && kind != "xml" {
+			res.ErrorHint = fmt.Sprintf("pick error: --pick is supported for JSON, HTML (CSS selector), and XML (tag/path) responses (got %s); use --grep", kind)
 			return res, nil
 		}
 	}
 
 	switch kind {
 	case "html":
+		if opts.Pick != "" {
+			picked, err := PickHTML(br, opts.Pick)
+			if err != nil {
+				res.ErrorHint = "pick error: " + err.Error()
+				return res, nil
+			}
+			res.Picked = picked
+			return res, nil
+		}
 		maxChars := 3000
 		if opts.MaxTokens > 0 {
 			maxChars = opts.MaxTokens * 6
@@ -154,6 +163,15 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		return res, nil
 
 	case "xml":
+		if opts.Pick != "" {
+			picked, err := PickXML(br, opts.Pick)
+			if err != nil {
+				res.ErrorHint = "pick error: " + err.Error()
+				return res, nil
+			}
+			res.Picked = picked
+			return res, nil
+		}
 		maxChars := 2400
 		if opts.MaxTokens > 0 {
 			maxChars = opts.MaxTokens * 5

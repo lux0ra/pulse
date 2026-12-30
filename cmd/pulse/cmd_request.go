@@ -439,6 +439,21 @@ func cmdRequest(defaultMethod string, args []string) int {
 			updateSnapshot = true
 		case a == "-L" || a == "--follow" || a == "--location":
 			follow = true
+		case a == "--follow-redirects":
+			if i+1 < len(args) {
+				lv := strings.ToLower(args[i+1])
+				if lv == "true" || lv == "1" {
+					follow = true
+					i++
+					continue
+				}
+				if lv == "false" || lv == "0" {
+					follow = false
+					i++
+					continue
+				}
+			}
+			follow = true
 		case a == "--no-follow" || a == "--no-redirect" || a == "--no-redirects":
 			follow = false
 		case a == "-k" || a == "--insecure":
@@ -490,7 +505,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 				return usageErr("invalid --max-tokens: " + v)
 			}
 			maxTokens = n
-		case a == "--headers":
+		case a == "--headers" || a == "--headers-mode":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for --headers")

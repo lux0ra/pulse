@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/lux0ra/pulse/internal/collection"
@@ -114,6 +115,9 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 		if a.Text != "" {
 			payload["text"] = security.StripANSI(a.Text)
 		}
+		if meta.Trace != nil && len(meta.Trace.Redirects) > 0 {
+			payload["redirects"] = cleanTrace(meta.Trace).Redirects
+		}
 		if opts.Trace && meta.Trace != nil {
 			payload["trace"] = cleanTrace(meta.Trace)
 			payload["timings"] = meta.Timings
@@ -121,9 +125,13 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 		return marshalBudgetedJSON(payload, opts.MaxTokens, []string{"text", "sample", "picked", "schema", "error_hint"})
 	}
 
-	// Line 1: compact status summary (always kept).
+	// Line 1: compact status summary (always kept; surfaces redirect hops inline when followed).
+	displayStatus := cleanStatus
+	if meta.Trace != nil && len(meta.Trace.Redirects) > 0 {
+		displayStatus = formatRedirectStatus(cleanStatus, cleanTrace(meta.Trace).Redirects)
+	}
 	statusLine := fmt.Sprintf("%s · %dms · %s · %s",
-		cleanStatus,
+		displayStatus,
 		meta.Timings.TotalMs,
 		formatBytes(meta.BodySize),
 		cleanCT,
@@ -232,6 +240,9 @@ func FormatResponse(meta store.EntryMeta, a *shrink.Analysis, opts FormatOptions
 	}
 
 	if len(bodySections) == 0 {
+		if strings.EqualFold(meta.Method, "HEAD") {
+			return headerBlock
+		}
 		return headerBlock + "\nbody: <empty>"
 	}
 
@@ -394,7 +405,7 @@ func FormatHistory(entries []store.EntryMeta, jsonOut bool) string {
 // HelpAgent returns a tight ~190-token LLM-optimized command cheatsheet.
 func HelpAgent() string {
 	return `pulse — token-efficient HTTP/API CLI & MCP (exit: 0=ok 2=usage 3=net 4=http 5=assert)
-REQ:     pulse <get|post|put|patch|delete|head|-I> <url> [-H "K: V"] [-d body|@file] [-F k=@file] [-q k=v] [-u user:pass] [-o file] [--pick '.a[k=v].{x,y}'] [--schema] [--dom] [--meta] [--diff @last] [--no-redirect] [--paginate] [--raw-body] [-v] [--max-tokens 400] [--fail] [--json]
+REQ:     pulse <get|post|put|patch|delete|head|-I> <url> [-H "K: V"] [-d body|@file] [-F k=@file] [-q k=v] [-u user:pass] [-o file] [--pick '.a[k=v].{x,y}'|'css'|'xml'] [--schema] [--dom] [--meta] [--diff @last] [--no-redirect] [--paginate] [--raw-body] [-v] [--max-tokens 400] [--fail] [--json]
 INSPECT: pulse inspect [@last|r_id] [--pick expr] [--grep 'a|b' [-E|-F]] [--dom] [--meta] [--schema] [-o file] [--pretty] [--raw-body] [--headers all] [--as-curl]
 DIFF:    pulse diff [@prev] [@last]
 BATCH:   pulse batch <METHOD> <URL> [<METHOD> <URL> ...]
@@ -437,4 +448,46 @@ func refOrLast(id string) string {
 		return id
 	}
 	return "@last"
+}
+
+// formatRedirectStatus turns redirects like ["307 https://a.com/x -> https://a.com/x/"]
+// into a compact status prefix like "307 -> 200 OK (→ /x/)".
+func formatRedirectStatus(finalStatus string, redirects []string) string {
+	if len(redirects) == 0 {
+		return finalStatus
+	}
+	var codes []string
+	var firstFrom, lastTo string
+	for i, hop := range redirects {
+		// Format from client.go: "<code:3xx> <fromURL> -> <toURL>"
+		left, to, hasArrow := strings.Cut(hop, " -> ")
+		if !hasArrow {
+			continue
+		}
+		code, from, hasSpace := strings.Cut(strings.TrimSpace(left), " ")
+		if hasSpace && code != "" && code != "0" {
+			codes = append(codes, code)
+		}
+		if i == 0 && hasSpace {
+			firstFrom = strings.TrimSpace(from)
+		}
+		lastTo = strings.TrimSpace(to)
+	}
+	if len(codes) == 0 {
+		return finalStatus
+	}
+	chain := strings.Join(codes, " -> ") + " -> " + finalStatus
+	if lastTo == "" {
+		return chain
+	}
+	dest := lastTo
+	if uFrom, e1 := url.Parse(firstFrom); e1 == nil {
+		if uTo, e2 := url.Parse(lastTo); e2 == nil && strings.EqualFold(uFrom.Scheme, uTo.Scheme) && strings.EqualFold(uFrom.Host, uTo.Host) {
+			dest = uTo.RequestURI()
+		}
+	}
+	if len(dest) > 80 {
+		dest = shrink.SafeUTF8Slice(dest, 77) + "..."
+	}
+	return fmt.Sprintf("%s (→ %s)", chain, dest)
 }

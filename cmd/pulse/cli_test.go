@@ -242,4 +242,55 @@ func TestCLISubcommandHelpNoRedirectMetaAndRegexGrep(t *testing.T) {
 	if code != agent.ExitOK || !strings.Contains(out, "(3 matches)") {
 		t.Fatalf("inspect --grep alternation failed: code=%d out=%q", code, out)
 	}
+
+	// 3. Inline redirect status on followed HEAD request & no noisy "body: <empty>" for HEAD
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/license":
+			w.Header().Set("Location", "/license/")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case "/license/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(`<!doctype html><html><head><link rel="canonical" href="https://luxora.lol/license/"><meta name="robots" content="index"></head><body>MIT</body></html>`))
+			}
+		case "/sitemap.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><urlset><url><loc>https://luxora.lol/</loc></url><url><loc>https://luxora.lol/license/</loc></url></urlset>`))
+		}
+	}))
+	defer srv2.Close()
+
+	code, out = captureStdout(t, func() int {
+		return run([]string{"head", "--no-cache", srv2.URL + "/license"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, "307 -> 200 OK (→ /license/)") {
+		t.Fatalf("expected inline redirect status on HEAD, got code=%d out=%q", code, out)
+	}
+	if strings.Contains(out, "body: <empty>") {
+		t.Fatalf("HEAD response should omit 'body: <empty>', got:\n%s", out)
+	}
+
+	// 4. --follow-redirects=false CLI parity with MCP + HTML CSS pick + XML sitemap pick
+	code, out = captureStdout(t, func() int {
+		return run([]string{"get", "--follow-redirects=false", "--headers-mode=all", "--no-cache", srv2.URL + "/license"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, "307 ") || !strings.Contains(out, "location=/license/") {
+		t.Fatalf("--follow-redirects=false / --headers-mode=all failed: code=%d out=%q", code, out)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return run([]string{"get", srv2.URL + "/license/", "--pick", "head link[rel=canonical], head meta[name=robots]"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, `rel="canonical"`) || !strings.Contains(out, `name="robots"`) {
+		t.Fatalf("HTML CSS --pick failed: code=%d out=%q", code, out)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return run([]string{"get", srv2.URL + "/sitemap.xml", "--pick", "loc"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, "https://luxora.lol/license/") {
+		t.Fatalf("XML sitemap --pick failed: code=%d out=%q", code, out)
+	}
 }

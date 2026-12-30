@@ -90,7 +90,7 @@ func cmdInspect(args []string) int {
 			asCurl = true
 		case a == "--json":
 			jsonOut = true
-		case a == "--headers":
+		case a == "--headers" || a == "--headers-mode":
 			v, ok := nextVal()
 			if !ok {
 				return usageErr("missing value for --headers")
