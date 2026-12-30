@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.5.0-18181b?style=flat-square" alt="Release: v1.5.0" />
+  <img src="https://img.shields.io/badge/release-v1.5.1-18181b?style=flat-square" alt="Release: v1.5.1" />
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="License: MIT" />
   <img src="https://img.shields.io/badge/MCP-7%20AI%20Clients-18181b?style=flat-square" alt="MCP готов для 7 ИИ-клиентов" />
 </p>

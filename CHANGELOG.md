@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.5.1 — 2026-12-31
+
+Agent UX upgrades from real-world sessions (0 new dependencies, 10.49 MB binary, 3.88 ms startup).
+
+### New Features & Fixes
+- **Inline redirect chain in status line (`internal/agent`):** followed redirects are now surfaced directly in the default status header (e.g. `307 -> 200 OK (→ /license/)`), and included as `"redirects"` in `--json` without needing `-v` or a second request.
+- **HTML CSS selector `--pick` (`internal/shrink/html_pick.go`, CLI & MCP):** supports comma-separated CSS selectors, combinators (` `, `>`, `+`, `~`), `#id`, `.class`, attribute matchers (`[k]`, `[k=v]`, `[k^=v]`, `[k$=v]`, `[k*=v]`, `[k~=v]`), and `@attr` / `::attr(name)` / `::text` extractors (e.g. `head link[rel=canonical], head meta[name=robots]`, `meta[property^=og:]`).
+- **Streaming XML `--pick` (`internal/shrink/xml_pick.go`, CLI & MCP):** O(depth)-RAM XML/sitemap/RSS/Atom projection supporting `loc`, `//loc`, `url.loc`, `.url[0:10].loc`, multi-field tables (`url.{loc,lastmod}`), and attributes (`entry.link@href`).
+- **HTML `<head>` SEO summary in `--dom` & new `--meta` mode (`internal/shrink/html.go`, CLI & MCP):** `--dom` now includes `canonical`, `robots`, `alternates` (`hreflang`), `og:`, and `twitter:` tags; `--meta` / `meta: true` streams only `<html lang>` + `<head>` (stopping at `<body>`) including JSON-LD `@type` extraction.
+- **RE2 regex & alternation in `--grep` (`internal/shrink/shrink.go`, CLI & MCP):** `GrepStream` now supports case-insensitive Go RE2 regex out of the box (e.g. `canonical|hreflang|og:url`) with safe literal fallback on bare URLs / invalid syntax, plus `-E`/`--regex` and `-F`/`--fixed-strings`.
+- **Subcommand `--help` / `-h` & CLI↔MCP flag parity (`cmd/pulse/help.go`):** every CLI subcommand (`pulse get --help`, `pulse inspect --help`, etc.) now prints focused usage with exit 0; added `--no-redirect`, `--no-redirects`, `--follow-redirects=true|false`, and `--headers-mode` aliases.
+- **Cleaner `HEAD` output (`internal/agent`):** omits redundant `body: <empty>` line on `HEAD` requests.
+
 ## v1.5.0 — 2026-12-29
 
 Major security, `curl` & Postman parity, token diet, TUI polish, and honest benchmark release (0 new dependencies, 10.26 MB static binary, 3.94 ms startup).
