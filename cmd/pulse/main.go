@@ -75,7 +75,7 @@ func startCLIUpdateCheck(args []string) func(exitCode int) {
 }
 
 func shouldSkipUpdateNotice(args []string) bool {
-	if len(args) == 0 {
+	if len(args) == 0 || hasHelpFlag(args) {
 		return true
 	}
 	cmd := strings.ToLower(args[0])
@@ -115,15 +115,28 @@ func dispatchCLI(args []string) int {
 	}
 
 	if args[0] == "-I" || args[0] == "--head" {
+		if hasHelpFlag(args[1:]) {
+			printSubcommandHelp("head")
+			return agent.ExitOK
+		}
 		return cmdRequest(http.MethodHead, append([]string{"--headers", "all"}, args[1:]...))
 	}
 
 	// `pulse -v` alone prints version; `pulse -v https://...` runs a verbose trace request (curl parity).
 	if (args[0] == "-v" || args[0] == "-V") && len(args) > 1 && args[0] == "-v" {
+		if hasHelpFlag(args[1:]) {
+			printSubcommandHelp("get")
+			return agent.ExitOK
+		}
 		return cmdRequest("", args)
 	}
 
 	cmd := strings.ToLower(args[0])
+	if len(args) > 1 && hasHelpFlag(args[1:]) {
+		if printSubcommandHelp(cmd) {
+			return agent.ExitOK
+		}
+	}
 	switch cmd {
 	case "-v", "-V", "--version", "version":
 		fmt.Printf("pulse %s (%s)\n", version, commit)

@@ -333,6 +333,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Pick            string            `json:"pick"`
 			Schema          bool              `json:"schema"`
 			DOM             bool              `json:"dom"`
+			Meta            bool              `json:"meta"`
 			Trace           bool              `json:"trace"`
 			HeadersMode     string            `json:"headers_mode"`
 			OutputFile      string            `json:"output_file"`
@@ -463,6 +464,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 				HeaderMode: shrink.HeaderMode(strings.ToLower(a.HeadersMode)),
 				SchemaOnly: a.Schema,
 				DOM:        a.DOM,
+				Meta:       a.Meta,
 				Pick:       a.Pick,
 			})
 			analysis = an
@@ -517,8 +519,11 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Ref       string `json:"ref"`
 			Pick      string `json:"pick"`
 			Grep      string `json:"grep"`
+			Regex     bool   `json:"regex"`
+			Fixed     bool   `json:"fixed"`
 			Schema    bool   `json:"schema"`
 			DOM       bool   `json:"dom"`
+			Meta      bool   `json:"meta"`
 			Trace     bool   `json:"trace"`
 			Headers   string `json:"headers"`
 			Raw       bool   `json:"raw"`
@@ -542,7 +547,14 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		defer f.Close()
 		if a.Grep != "" {
-			matches, total := shrink.GrepStream(f, a.Grep, 30)
+			matches, total, gErr := shrink.GrepStreamWithOptions(f, a.Grep, shrink.GrepOptions{
+				MaxMatches: 30,
+				Regex:      a.Regex,
+				Fixed:      a.Fixed,
+			})
+			if gErr != nil {
+				return gErr.Error(), true
+			}
 			body := strings.Join(matches, "\n")
 			if total > len(matches) {
 				body += fmt.Sprintf("\n...(+%d more)", total-len(matches))
@@ -555,6 +567,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			HeaderMode: shrink.HeaderMode(a.Headers),
 			SchemaOnly: a.Schema,
 			DOM:        a.DOM,
+			Meta:       a.Meta,
 			Pick:       a.Pick,
 			Raw:        a.Raw,
 		})
@@ -835,7 +848,8 @@ func toolDefinitions(allTools bool) []map[string]any {
 					"form":             map[string]any{"type": "object", "description": "Multipart fields (@cwd_file to upload)"},
 					"pick":             map[string]any{"type": "string", "description": "JSON filter/pick e.g. .items[status=ok][0:5].{id,name}"},
 					"schema":           map[string]any{"type": "boolean", "description": "JSON schema only"},
-					"dom":              map[string]any{"type": "boolean", "description": "Compact HTML DOM skeleton"},
+					"dom":              map[string]any{"type": "boolean", "description": "Compact HTML DOM skeleton + head SEO"},
+					"meta":             map[string]any{"type": "boolean", "description": "HTML head SEO/OG/canonical/robots"},
 					"trace":            map[string]any{"type": "boolean", "description": "Proto/IP/TLS/redirects/timings"},
 					"headers_mode":     map[string]any{"type": "string", "description": "signal|all|none"},
 					"output_file":      map[string]any{"type": "string", "description": "Save raw body to cwd path"},
@@ -851,15 +865,16 @@ func toolDefinitions(allTools bool) []map[string]any {
 		},
 		{
 			"name":        "pulse_inspect",
-			"description": "Inspect cached response offline (0ms) via pick, grep, dom, schema, trace, or raw.",
+			"description": "Inspect cached response offline (0ms) via pick, grep (RE2 regex), dom, meta, schema, trace, or raw.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"ref":        map[string]any{"type": "string", "description": "@last|@prev|r_xxxx"},
 					"pick":       map[string]any{"type": "string", "description": "JSON filter/pick e.g. .data[k=v][0:5].{id,name}"},
-					"grep":       map[string]any{"type": "string", "description": "Streaming substring search"},
+					"grep":       map[string]any{"type": "string", "description": "RE2 regex or substring (e.g. a|b)"},
 					"schema":     map[string]any{"type": "boolean"},
 					"dom":        map[string]any{"type": "boolean"},
+					"meta":       map[string]any{"type": "boolean", "description": "HTML head SEO/OG/canonical/robots"},
 					"trace":      map[string]any{"type": "boolean"},
 					"headers":    map[string]any{"type": "string", "description": "signal|all|none"},
 					"raw":        map[string]any{"type": "boolean"},

@@ -99,3 +99,89 @@ func TestAuditShrinkUpgrades(t *testing.T) {
 		t.Fatalf("expected compact ID-keyed prepend diff (2 lines), got %d: %v", len(dPrepend.BodyDiffs), dPrepend.BodyDiffs)
 	}
 }
+
+func TestGrepRegexAlternationAndHTMLMetaAndDOMHeadSEO(t *testing.T) {
+	seoHTML := `<!doctype html><html lang="en"><head>` +
+		`<title>Luxora — Portfolio</title>` +
+		`<meta name="description" content="Systems engineer and CLI builder">` +
+		`<meta name="robots" content="index, follow">` +
+		`<link rel="canonical" href="https://luxora.lol/">` +
+		`<link rel="alternate" hreflang="en" href="https://luxora.lol/en">` +
+		`<link rel="alternate" hreflang="ru" href="https://luxora.lol/ru">` +
+		`<meta property="og:title" content="Luxora">` +
+		`<meta property="og:url" content="https://luxora.lol/">` +
+		`<meta property="og:image" content="https://luxora.lol/og.png">` +
+		`<meta name="twitter:card" content="summary_large_image">` +
+		`<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite"},{"@type":"Person"}]}</script>` +
+		`</head><body><main><h1>BODY_SENTINEL_ONLY</h1><p>Query https://luxora.lol/?a=1&b=2 and [unclosed</p></main></body></html>`
+
+	// 1. Grep alternation `canonical|hreflang|og:url` works out of the box (RE2 regex)!
+	matches, total := GrepStream(strings.NewReader(seoHTML), `canonical|hreflang|og:url`, 10)
+	if total != 4 || len(matches) != 4 {
+		t.Fatalf("expected 4 matches for canonical|hreflang|og:url (canonical + 2 hreflang + og:url), got total=%d matches=%v", total, matches)
+	}
+
+	// 2. Fixed-strings (-F) treats `canonical|hreflang` literally (0 matches)
+	_, fixedTotal, err := GrepStreamWithOptions(strings.NewReader(seoHTML), `canonical|hreflang`, GrepOptions{MaxMatches: 10, Fixed: true})
+	if err != nil || fixedTotal != 0 {
+		t.Fatalf("expected 0 fixed matches for literal pipe, got total=%d err=%v", fixedTotal, err)
+	}
+
+	// 3. Strict regex (-E) rejects invalid regex, while auto-mode falls back to literal `[unclosed`
+	if _, _, err := GrepStreamWithOptions(strings.NewReader(seoHTML), `[unclosed`, GrepOptions{Regex: true}); err == nil {
+		t.Fatalf("expected error in strict regex mode for [unclosed")
+	}
+	if _, autoTotal := GrepStream(strings.NewReader(seoHTML), `[unclosed`, 5); autoTotal != 1 {
+		t.Fatalf("expected auto-mode literal fallback for [unclosed, got %d", autoTotal)
+	}
+
+	// 4. Bare URL with `?` matches literally without regex escaping
+	if _, urlTotal := GrepStream(strings.NewReader(seoHTML), `https://luxora.lol/?a=1&b=2`, 5); urlTotal != 1 {
+		t.Fatalf("expected bare URL literal match, got %d", urlTotal)
+	}
+
+	// 5. HTMLToDOM includes full SEO <head> summary (title, canonical, robots, alternates, og, twitter)
+	dom := HTMLToDOM(strings.NewReader(seoHTML), 4000)
+	for _, want := range []string{
+		`title "Luxora — Portfolio"`,
+		`canonical "https://luxora.lol/"`,
+		`robots "index, follow"`,
+		`alternates [en="https://luxora.lol/en" ru="https://luxora.lol/ru"]`,
+		`og: title="Luxora" url="https://luxora.lol/" image="https://luxora.lol/og.png"`,
+		`twitter: card="summary_large_image"`,
+	} {
+		if !strings.Contains(dom, want) {
+			t.Fatalf("--dom missing SEO head item %q:\n%s", want, dom)
+		}
+	}
+
+	// 6. HTMLToMeta extracts full <head> SEO/OG/LD+JSON and stops before <body>
+	metaOut := HTMLToMeta(strings.NewReader(seoHTML), 2400)
+	for _, want := range []string{
+		`meta:`,
+		`lang: "en"`,
+		`title: "Luxora — Portfolio"`,
+		`description: "Systems engineer and CLI builder"`,
+		`canonical: "https://luxora.lol/"`,
+		`robots: "index, follow"`,
+		`alternates: en="https://luxora.lol/en" · ru="https://luxora.lol/ru"`,
+		`og:title: "Luxora"`,
+		`og:url: "https://luxora.lol/"`,
+		`og:image: "https://luxora.lol/og.png"`,
+		`twitter:card: "summary_large_image"`,
+		`ld+json: [WebSite, Person]`,
+	} {
+		if !strings.Contains(metaOut, want) {
+			t.Fatalf("--meta missing %q:\n%s", want, metaOut)
+		}
+	}
+	if strings.Contains(metaOut, "BODY_SENTINEL_ONLY") {
+		t.Fatalf("--meta must stop at <body>, leaked body content:\n%s", metaOut)
+	}
+
+	// 7. Analyze with Meta:true on non-HTML returns helpful error hint
+	an, err := Analyze(store.EntryMeta{ContentType: "application/json"}, strings.NewReader(`{"ok":true}`), Options{Meta: true})
+	if err != nil || !strings.Contains(an.ErrorHint, "--meta is only supported for HTML") {
+		t.Fatalf("expected non-HTML --meta error hint, got an=%+v err=%v", an, err)
+	}
+}

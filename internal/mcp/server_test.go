@@ -360,3 +360,29 @@ func TestMCPSandboxBlocksFormFileExfilAndPulseRunEscapeAndSlimTools(t *testing.T
 		t.Fatalf("headers:\"all\" alias failed: isErr=%v txt=%s", isErr, txt)
 	}
 }
+
+func TestMCPMetaAndRegexGrep(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Demo</title><link rel="canonical" href="https://luxora.lol/"><meta property="og:url" content="https://luxora.lol/"></head><body>Hi</body></html>`))
+	}))
+	defer api.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("1.5.1-test", st)
+
+	reqArgs, _ := json.Marshal(map[string]any{"url": api.URL, "meta": true})
+	txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", reqArgs)
+	if isErr || !strings.Contains(txt, `canonical: "https://luxora.lol/"`) {
+		t.Fatalf("pulse_request meta failed: isErr=%v txt=%s", isErr, txt)
+	}
+
+	grepArgs, _ := json.Marshal(map[string]any{"ref": "@last", "grep": "canonical|og:url"})
+	gtxt, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", grepArgs)
+	if isErr || !strings.Contains(gtxt, "(2 matches)") {
+		t.Fatalf("pulse_inspect regex grep failed: isErr=%v txt=%s", isErr, gtxt)
+	}
+}

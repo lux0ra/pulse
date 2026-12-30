@@ -181,3 +181,65 @@ func TestCLICurlParityFlagsFromCurlAndCursorHookExitZero(t *testing.T) {
 		}
 	}
 }
+
+func TestCLISubcommandHelpNoRedirectMetaAndRegexGrep(t *testing.T) {
+	t.Setenv("PULSE_CACHE_DIR", t.TempDir())
+
+	// 1. Subcommand --help / -h returns exit 0 with focused usage (never "unknown flag: --help")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"get", "--help"}, "--no-redirect"},
+		{[]string{"inspect", "--help"}, "--meta"},
+		{[]string{"run", "-h"}, "--junit"},
+		{[]string{"ws", "--help"}, "--send"},
+		{[]string{"mcp", "--help"}, "--allow-env"},
+	} {
+		code, out := captureStdout(t, func() int { return run(tc.args) })
+		if code != agent.ExitOK || !strings.Contains(out, tc.want) {
+			t.Fatalf("help for %v failed: code=%d want=%q out=%q", tc.args, code, tc.want, out)
+		}
+	}
+
+	// 2. --no-redirect alias stops 307 redirect, --meta extracts HTML <head>, and --grep supports regex alternation
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redir":
+			w.Header().Set("Location", "/final")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html lang="en"><head><title>Site</title><link rel="canonical" href="https://luxora.lol/"><link rel="alternate" hreflang="en" href="https://luxora.lol/en"><meta property="og:url" content="https://luxora.lol/"><meta name="robots" content="index,follow"></head><body><p>Hello</p></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	code, out := captureStdout(t, func() int {
+		return run([]string{"get", "--no-redirect", "--no-cache", srv.URL + "/redir"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, "307 ") {
+		t.Fatalf("--no-redirect failed: code=%d out=%q", code, out)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return run([]string{"get", "--meta", srv.URL + "/page"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, `canonical: "https://luxora.lol/"`) || !strings.Contains(out, `robots: "index,follow"`) {
+		t.Fatalf("get --meta failed: code=%d out=%q", code, out)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return run([]string{"inspect", "@last", "--meta"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, `og:url: "https://luxora.lol/"`) {
+		t.Fatalf("inspect --meta failed: code=%d out=%q", code, out)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return run([]string{"inspect", "@last", "--grep", "canonical|hreflang|og:url"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, "(3 matches)") {
+		t.Fatalf("inspect --grep alternation failed: code=%d out=%q", code, out)
+	}
+}

@@ -24,8 +24,11 @@ func cmdInspect(args []string) int {
 		hasRef     = false
 		pickExpr   = ""
 		grepPat    = ""
+		grepRegex  = false
+		grepFixed  = false
 		schemaOnly = false
 		domMode    = false
+		metaMode   = false
 		rawOut     = false
 		rawBodyOut = false
 		prettyOut  = false
@@ -59,6 +62,10 @@ func cmdInspect(args []string) int {
 				return usageErr("missing value for --grep")
 			}
 			grepPat = v
+		case a == "-E" || a == "--regex":
+			grepRegex = true
+		case a == "-F" || a == "--fixed-strings":
+			grepFixed = true
 		case a == "-o" || a == "--output":
 			v, ok := nextVal()
 			if !ok {
@@ -71,6 +78,8 @@ func cmdInspect(args []string) int {
 			schemaOnly = true
 		case a == "--dom":
 			domMode = true
+		case a == "--meta":
+			metaMode = true
 		case a == "--raw":
 			rawOut = true
 		case a == "--raw-body" || a == "--body-only":
@@ -271,7 +280,14 @@ func cmdInspect(args []string) int {
 	}
 
 	if grepPat != "" {
-		matches, total := shrink.GrepStream(f, grepPat, 30)
+		matches, total, gErr := shrink.GrepStreamWithOptions(f, grepPat, shrink.GrepOptions{
+			MaxMatches: 30,
+			Regex:      grepRegex,
+			Fixed:      grepFixed,
+		})
+		if gErr != nil {
+			return usageErr(gErr.Error())
+		}
 		if jsonOut {
 			cleanMatches := make([]string, len(matches))
 			for i, m := range matches {
@@ -308,6 +324,7 @@ func cmdInspect(args []string) int {
 		HeaderMode: headerMode,
 		SchemaOnly: schemaOnly,
 		DOM:        domMode,
+		Meta:       metaMode,
 		Pick:       pickExpr,
 		Raw:        rawOut,
 	})

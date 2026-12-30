@@ -90,6 +90,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 		headerMode      = shrink.HeadersSignal
 		schemaOnly      = false
 		domMode         = false
+		metaMode        = false
 		pickExpr        = ""
 		diffRef         = ""
 		rawOut          = false
@@ -438,7 +439,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			updateSnapshot = true
 		case a == "-L" || a == "--follow" || a == "--location":
 			follow = true
-		case a == "--no-follow":
+		case a == "--no-follow" || a == "--no-redirect" || a == "--no-redirects":
 			follow = false
 		case a == "-k" || a == "--insecure":
 			insecure = true
@@ -503,6 +504,8 @@ func cmdRequest(defaultMethod string, args []string) int {
 			schemaOnly = true
 		case a == "--dom":
 			domMode = true
+		case a == "--meta":
+			metaMode = true
 		case a == "--pick":
 			v, ok := nextVal()
 			if !ok {
@@ -891,6 +894,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			HeaderMode: headerMode,
 			SchemaOnly: schemaOnly,
 			DOM:        domMode,
+			Meta:       metaMode,
 			Pick:       pickExpr,
 			Raw:        rawOut,
 		})

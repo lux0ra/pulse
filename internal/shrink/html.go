@@ -1,6 +1,7 @@
 package shrink
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -417,7 +418,12 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 		inHead       bool
 		inTitle      bool
 		titleBuf     strings.Builder
+		canonicalURL string
+		robotsVal    string
+		alternates   []string
 		headMeta     []string
+		ogPairs      []string
+		twitterPairs []string
 		spaScriptTag string
 		spaScriptLen int
 		spaHints     []string
@@ -478,6 +484,36 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 				switch tag {
 				case "title":
 					inTitle = true
+				case "link":
+					if hasAttr {
+						var rel, href, hreflang string
+						for {
+							kB, vB, more := z.TagAttr()
+							k := strings.ToLower(string(kB))
+							v := strings.TrimSpace(string(vB))
+							switch k {
+							case "rel":
+								rel = strings.ToLower(v)
+							case "href":
+								href = v
+							case "hreflang":
+								hreflang = v
+							}
+							if !more {
+								break
+							}
+						}
+						if href != "" {
+							if len(href) > 120 {
+								href = SafeUTF8Slice(href, 117) + "..."
+							}
+							if hasRelToken(rel, "canonical") && canonicalURL == "" {
+								canonicalURL = href
+							} else if hasRelToken(rel, "alternate") && hreflang != "" {
+								alternates = append(alternates, fmt.Sprintf("%s=%q", hreflang, href))
+							}
+						}
+					}
 				case "meta":
 					if hasAttr {
 						var mName, mContent string
@@ -494,11 +530,36 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 								break
 							}
 						}
-						if mContent != "" && (strings.Contains(mName, "csrf") || mName == "description" || mName == "og:title") && len(headMeta) < 4 {
-							if len(mContent) > 64 {
-								mContent = SafeUTF8Slice(mContent, 61) + "..."
+						if mContent != "" {
+							val := mContent
+							if len(val) > 80 {
+								val = SafeUTF8Slice(val, 77) + "..."
 							}
-							headMeta = append(headMeta, fmt.Sprintf("meta[%s=%q]", mName, mContent))
+							switch {
+							case mName == "robots" && robotsVal == "":
+								robotsVal = val
+							case strings.HasPrefix(mName, "og:"):
+								shortKey := strings.TrimPrefix(mName, "og:")
+								switch shortKey {
+								case "title", "description", "url", "image", "type":
+									if len(ogPairs) < 5 {
+										ogPairs = append(ogPairs, fmt.Sprintf("%s=%q", shortKey, val))
+									}
+								}
+							case strings.HasPrefix(mName, "twitter:"):
+								shortKey := strings.TrimPrefix(mName, "twitter:")
+								switch shortKey {
+								case "card", "title", "image":
+									if len(twitterPairs) < 3 {
+										twitterPairs = append(twitterPairs, fmt.Sprintf("%s=%q", shortKey, val))
+									}
+								}
+							case (strings.Contains(mName, "csrf") || mName == "description") && len(headMeta) < 4:
+								if len(val) > 64 {
+									val = SafeUTF8Slice(val, 61) + "..."
+								}
+								headMeta = append(headMeta, fmt.Sprintf("meta[%s=%q]", mName, val))
+							}
 						}
 					}
 				}
@@ -660,8 +721,33 @@ render:
 	if title := strings.TrimSpace(titleBuf.String()); title != "" {
 		fmt.Fprintf(&b, "\n  title %q", title)
 	}
+	if canonicalURL != "" {
+		fmt.Fprintf(&b, "\n  canonical %q", canonicalURL)
+	}
+	if robotsVal != "" {
+		fmt.Fprintf(&b, "\n  robots %q", robotsVal)
+	}
+	if len(alternates) > 0 {
+		shown := alternates
+		extra := 0
+		if len(shown) > 6 {
+			extra = len(shown) - 6
+			shown = shown[:6]
+		}
+		if extra > 0 {
+			fmt.Fprintf(&b, "\n  alternates [%s ...+%d]", strings.Join(shown, " "), extra)
+		} else {
+			fmt.Fprintf(&b, "\n  alternates [%s]", strings.Join(shown, " "))
+		}
+	}
 	for _, hm := range headMeta {
 		b.WriteString("\n  " + hm)
+	}
+	if len(ogPairs) > 0 {
+		fmt.Fprintf(&b, "\n  og: %s", strings.Join(ogPairs, " "))
+	}
+	if len(twitterPairs) > 0 {
+		fmt.Fprintf(&b, "\n  twitter: %s", strings.Join(twitterPairs, " "))
 	}
 	for _, sh := range spaHints {
 		b.WriteString("\n  " + sh)
@@ -744,4 +830,300 @@ func writeDOMNode(b *strings.Builder, n *domNode, depth int, maxChars int) bool 
 		}
 	}
 	return trunc
+}
+
+func hasRelToken(rel, target string) bool {
+	for _, tok := range strings.Fields(rel) {
+		if tok == target {
+			return true
+		}
+	}
+	return false
+}
+
+// HTMLToMeta streams only <html lang> and <head> (stopping immediately at <body>) to extract
+// a compact SEO/OpenGraph/Twitter/canonical/hreflang/robots/JSON-LD summary for --meta.
+func HTMLToMeta(r io.Reader, maxChars int) string {
+	if maxChars <= 0 {
+		maxChars = 2400
+	}
+	z := html.NewTokenizer(r)
+	z.SetMaxBuf(256 * 1024)
+
+	var (
+		htmlLang    string
+		inHead      bool
+		inTitle     bool
+		inJSONLD    bool
+		titleBuf    strings.Builder
+		jsonLDBuf   strings.Builder
+		canonical   string
+		robots      string
+		description string
+		alternates  []string
+		ogTags      [][2]string
+		twitterTags [][2]string
+		otherMeta   [][2]string
+		ldTypes     []string
+		ldBytes     int
+		seenTokens  int
+	)
+	const maxHeadTokens = 40000
+
+	for seenTokens < maxHeadTokens {
+		seenTokens++
+		tt := z.Next()
+		switch tt {
+		case html.ErrorToken:
+			goto render
+		case html.StartTagToken, html.SelfClosingTagToken:
+			nameBytes, hasAttr := z.TagName()
+			tag := strings.ToLower(string(nameBytes))
+			switch tag {
+			case "html":
+				if hasAttr {
+					for {
+						kB, vB, more := z.TagAttr()
+						if strings.EqualFold(string(kB), "lang") && htmlLang == "" {
+							htmlLang = strings.TrimSpace(string(vB))
+						}
+						if !more {
+							break
+						}
+					}
+				}
+			case "head":
+				inHead = true
+			case "body":
+				// Stop scanning once body begins (O(head) cost even on multi-MB HTML).
+				goto render
+			case "title":
+				inTitle = true
+			case "link":
+				if hasAttr {
+					var rel, href, hreflang, ltype string
+					for {
+						kB, vB, more := z.TagAttr()
+						k := strings.ToLower(string(kB))
+						v := strings.TrimSpace(string(vB))
+						switch k {
+						case "rel":
+							rel = strings.ToLower(v)
+						case "href":
+							href = v
+						case "hreflang":
+							hreflang = v
+						case "type":
+							ltype = strings.ToLower(v)
+						}
+						if !more {
+							break
+						}
+					}
+					if href != "" {
+						if len(href) > 160 {
+							href = SafeUTF8Slice(href, 157) + "..."
+						}
+						switch {
+						case hasRelToken(rel, "canonical") && canonical == "":
+							canonical = href
+						case hasRelToken(rel, "alternate") && hreflang != "":
+							if len(alternates) < 20 {
+								alternates = append(alternates, fmt.Sprintf("%s=%q", hreflang, href))
+							}
+						case hasRelToken(rel, "alternate") && (strings.Contains(ltype, "rss") || strings.Contains(ltype, "atom")):
+							if len(otherMeta) < 12 {
+								otherMeta = append(otherMeta, [2]string{"feed", href})
+							}
+						}
+					}
+				}
+			case "meta":
+				if hasAttr {
+					var mName, mContent string
+					for {
+						kB, vB, more := z.TagAttr()
+						k := strings.ToLower(string(kB))
+						v := strings.TrimSpace(string(vB))
+						if k == "name" || k == "property" {
+							mName = strings.ToLower(v)
+						} else if k == "content" {
+							mContent = v
+						}
+						if !more {
+							break
+						}
+					}
+					if mName != "" && mContent != "" {
+						val := collapseSpaces(mContent)
+						if len(val) > 160 {
+							val = SafeUTF8Slice(val, 157) + "..."
+						}
+						switch {
+						case mName == "description" && description == "":
+							description = val
+						case mName == "robots" && robots == "":
+							robots = val
+						case strings.HasPrefix(mName, "og:"):
+							if len(ogTags) < 16 {
+								ogTags = append(ogTags, [2]string{mName, val})
+							}
+						case strings.HasPrefix(mName, "twitter:"):
+							if len(twitterTags) < 12 {
+								twitterTags = append(twitterTags, [2]string{mName, val})
+							}
+						case mName == "googlebot" || mName == "author" || mName == "theme-color" || mName == "viewport" || strings.HasPrefix(mName, "article:") || strings.Contains(mName, "csrf"):
+							if len(otherMeta) < 12 {
+								otherMeta = append(otherMeta, [2]string{mName, val})
+							}
+						}
+					}
+				}
+			case "script":
+				if hasAttr && tt == html.StartTagToken {
+					for {
+						kB, vB, more := z.TagAttr()
+						if strings.EqualFold(string(kB), "type") && strings.EqualFold(strings.TrimSpace(string(vB)), "application/ld+json") {
+							inJSONLD = true
+							jsonLDBuf.Reset()
+						}
+						if !more {
+							break
+						}
+					}
+				}
+			}
+
+		case html.EndTagToken:
+			nameBytes, _ := z.TagName()
+			tag := strings.ToLower(string(nameBytes))
+			switch tag {
+			case "title":
+				inTitle = false
+			case "head":
+				if inHead {
+					goto render
+				}
+			case "script":
+				if inJSONLD {
+					inJSONLD = false
+					raw := strings.TrimSpace(jsonLDBuf.String())
+					ldBytes += len(raw)
+					extractJSONLDTypes(raw, &ldTypes)
+					jsonLDBuf.Reset()
+				}
+			}
+
+		case html.TextToken:
+			if inTitle && titleBuf.Len() < 200 {
+				t := collapseSpaces(string(z.Text()))
+				if t != "" {
+					if titleBuf.Len() > 0 {
+						titleBuf.WriteByte(' ')
+					}
+					titleBuf.WriteString(SafeUTF8Slice(t, 200-titleBuf.Len()))
+				}
+			} else if inJSONLD && jsonLDBuf.Len() < 32*1024 {
+				jsonLDBuf.Write(z.Text())
+			}
+		}
+	}
+
+render:
+	var lines []string
+	if htmlLang != "" {
+		lines = append(lines, fmt.Sprintf("  lang: %q", htmlLang))
+	}
+	if title := strings.TrimSpace(titleBuf.String()); title != "" {
+		lines = append(lines, fmt.Sprintf("  title: %q", title))
+	}
+	if description != "" {
+		lines = append(lines, fmt.Sprintf("  description: %q", description))
+	}
+	if canonical != "" {
+		lines = append(lines, fmt.Sprintf("  canonical: %q", canonical))
+	}
+	if robots != "" {
+		lines = append(lines, fmt.Sprintf("  robots: %q", robots))
+	}
+	if len(alternates) > 0 {
+		lines = append(lines, "  alternates: "+strings.Join(alternates, " · "))
+	}
+	for _, kv := range ogTags {
+		lines = append(lines, fmt.Sprintf("  %s: %q", kv[0], kv[1]))
+	}
+	for _, kv := range twitterTags {
+		lines = append(lines, fmt.Sprintf("  %s: %q", kv[0], kv[1]))
+	}
+	for _, kv := range otherMeta {
+		lines = append(lines, fmt.Sprintf("  %s: %q", kv[0], kv[1]))
+	}
+	if ldBytes > 0 {
+		if len(ldTypes) > 0 {
+			lines = append(lines, fmt.Sprintf("  ld+json: [%s] (%s)", strings.Join(ldTypes, ", "), humanBytes(int64(ldBytes))))
+		} else {
+			lines = append(lines, fmt.Sprintf("  ld+json: (%s)", humanBytes(int64(ldBytes))))
+		}
+	}
+	if len(lines) == 0 {
+		return "meta: <none>"
+	}
+	var b strings.Builder
+	b.WriteString("meta:")
+	for _, l := range lines {
+		if b.Len()+len(l)+1 > maxChars {
+			b.WriteString("\n  ...[meta truncated]")
+			break
+		}
+		b.WriteByte('\n')
+		b.WriteString(l)
+	}
+	return b.String()
+}
+
+func extractJSONLDTypes(raw string, out *[]string) {
+	if raw == "" || len(*out) >= 8 {
+		return
+	}
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return
+	}
+	seen := make(map[string]bool, len(*out))
+	for _, s := range *out {
+		seen[s] = true
+	}
+	var walk func(node any)
+	walk = func(node any) {
+		if len(*out) >= 8 {
+			return
+		}
+		switch x := node.(type) {
+		case map[string]any:
+			if t, ok := x["@type"]; ok {
+				switch tv := t.(type) {
+				case string:
+					if tv != "" && !seen[tv] {
+						seen[tv] = true
+						*out = append(*out, tv)
+					}
+				case []any:
+					for _, item := range tv {
+						if s, ok := item.(string); ok && s != "" && !seen[s] {
+							seen[s] = true
+							*out = append(*out, s)
+						}
+					}
+				}
+			}
+			if g, ok := x["@graph"]; ok {
+				walk(g)
+			}
+		case []any:
+			for _, elem := range x {
+				walk(elem)
+			}
+		}
+	}
+	walk(v)
 }

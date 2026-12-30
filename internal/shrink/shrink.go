@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lux0ra/pulse/internal/store"
 )
@@ -17,6 +19,7 @@ type Options struct {
 	HeaderMode HeaderMode
 	SchemaOnly bool
 	DOM        bool
+	Meta       bool
 	Pick       string
 	Raw        bool
 }
@@ -79,6 +82,10 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 
 	switch kind {
 	case "json":
+		if opts.Meta {
+			res.ErrorHint = "meta error: --meta is only supported for HTML responses (got json)"
+			return res, nil
+		}
 		if opts.Pick != "" {
 			val, err := Pick(br, opts.Pick)
 			if err != nil {
@@ -108,6 +115,10 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		return res, nil
 
 	default:
+		if opts.Meta && kind != "html" {
+			res.ErrorHint = fmt.Sprintf("meta error: --meta is only supported for HTML responses (got %s)", kind)
+			return res, nil
+		}
 		if opts.Pick != "" {
 			res.ErrorHint = fmt.Sprintf("pick error: --pick is only supported for JSON responses (got %s); use --grep or --dom", kind)
 			return res, nil
@@ -120,9 +131,12 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		if opts.MaxTokens > 0 {
 			maxChars = opts.MaxTokens * 6
 		}
-		if opts.DOM {
+		switch {
+		case opts.Meta:
+			res.Text = HTMLToMeta(br, maxChars)
+		case opts.DOM:
 			res.Text = HTMLToDOM(br, maxChars)
-		} else {
+		default:
 			res.Text = HTMLToMarkdown(br, meta.StatusCode, maxChars)
 		}
 		return res, nil
@@ -272,15 +286,58 @@ func readTextPreview(r io.Reader, maxChars int) string {
 	return s
 }
 
+// GrepOptions configures streaming body search.
+type GrepOptions struct {
+	MaxMatches int
+	Regex      bool // strict RE2 regex mode (returns compile error on invalid syntax)
+	Fixed      bool // literal case-insensitive substring mode (no regex)
+}
+
 // GrepStream searches a cached body in O(1) memory, handling arbitrarily long lines
 // (including >1MB minified single-line JSON) without hitting bufio.Scanner limits.
+// By default it supports case-insensitive Go RE2 regex (including alternation like `a|b`)
+// with automatic fallback to literal substring on invalid regex syntax or URL literals.
 func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
+	matches, total, _ := GrepStreamWithOptions(r, pattern, GrepOptions{MaxMatches: maxMatches})
+	return matches, total
+}
+
+// GrepStreamWithOptions performs streaming grep with explicit regex/fixed control.
+func GrepStreamWithOptions(r io.Reader, pattern string, opts GrepOptions) ([]string, int, error) {
+	maxMatches := opts.MaxMatches
 	if maxMatches <= 0 {
 		maxMatches = 20
 	}
 	if pattern == "" {
-		return nil, 0
+		return nil, 0, nil
 	}
+
+	var re *regexp.Regexp
+	if !opts.Fixed {
+		useRegex := opts.Regex
+		if !useRegex {
+			// Treat bare URLs without alternation as literal so `?query=1` matches verbatim.
+			isBareURL := (strings.HasPrefix(pattern, "http://") || strings.HasPrefix(pattern, "https://")) && !strings.Contains(pattern, "|")
+			if !isBareURL && len(pattern) <= 1024 {
+				useRegex = true
+			}
+		}
+		if useRegex {
+			if len(pattern) > 1024 {
+				return nil, 0, fmt.Errorf("grep regex pattern too long (%d > 1024 bytes)", len(pattern))
+			}
+			compiled, err := regexp.Compile("(?i)" + pattern)
+			if err != nil {
+				if opts.Regex {
+					return nil, 0, fmt.Errorf("invalid grep regex %q: %w", pattern, err)
+				}
+				// Auto mode falls back gracefully to literal substring on malformed regex (e.g. "[unclosed").
+			} else {
+				re = compiled
+			}
+		}
+	}
+
 	br := bufio.NewReaderSize(r, 64*1024)
 	lowerPat := strings.ToLower(pattern)
 	patLen := len(lowerPat)
@@ -291,11 +348,47 @@ func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
 	const chunkSize = 64 * 1024
 	const snippetContext = 80
 	overlap := patLen + snippetContext
+	if re != nil && overlap < 256 {
+		overlap = 256
+	}
 	if overlap < 128 {
 		overlap = 128
 	}
 
 	emitLineMatches := func(lineStr string, ln int, maxEnd int) {
+		if re != nil {
+			pos := 0
+			for pos <= len(lineStr) {
+				loc := re.FindStringIndex(lineStr[pos:])
+				if loc == nil {
+					break
+				}
+				absStart := pos + loc[0]
+				absEnd := pos + loc[1]
+				if maxEnd >= 0 && absStart >= maxEnd {
+					break
+				}
+				total++
+				matchLen := absEnd - absStart
+				if matchLen < 1 {
+					matchLen = 1
+				}
+				if len(matches) < maxMatches {
+					matches = append(matches, fmt.Sprintf("L%d: %s", ln, formatGrepSnippet(lineStr, absStart, matchLen)))
+				}
+				if absEnd > pos {
+					pos = absEnd
+				} else {
+					_, sz := utf8.DecodeRuneInString(lineStr[pos:])
+					if sz <= 0 {
+						sz = 1
+					}
+					pos += sz
+				}
+			}
+			return
+		}
+
 		lowerLine := strings.ToLower(lineStr)
 		// If Unicode case folding changed byte length (e.g. U+0130), slice from lowerLine so offsets always align.
 		src := lineStr
@@ -376,7 +469,7 @@ func GrepStream(r io.Reader, pattern string, maxMatches int) ([]string, int) {
 			break
 		}
 	}
-	return matches, total
+	return matches, total, nil
 }
 
 func formatGrepSnippet(line string, matchIdx, patLen int) string {
