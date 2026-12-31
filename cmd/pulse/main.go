@@ -148,6 +148,11 @@ func dispatchCLI(args []string) int {
 		fmt.Println(agent.HelpAgentFull())
 		return agent.ExitOK
 	case "-h", "--help", "help":
+		if cmd == "help" && len(args) > 1 {
+			if printSubcommandHelp(args[1]) {
+				return agent.ExitOK
+			}
+		}
 		printHelp()
 		return agent.ExitOK
 	case "tui":

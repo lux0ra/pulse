@@ -22,7 +22,12 @@ func hasHelpFlag(args []string) bool {
 func printSubcommandHelp(cmd string) bool {
 	switch strings.ToLower(cmd) {
 	case "get", "post", "put", "patch", "delete", "head", "options", "req", "-i", "--head":
-		fmt.Println("Usage: pulse " + cmd + ` <url> [flags]
+		lc := strings.ToLower(cmd)
+		usageCmd := lc
+		if usageCmd == "-i" || usageCmd == "--head" {
+			usageCmd = "head"
+		}
+		fmt.Println("Usage: pulse " + usageCmd + ` <url> [flags]
 
 DATA & HEADERS:
   -X, --method <VERB>           HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD)
@@ -79,9 +84,25 @@ NETWORK, TLS & PAGINATION:
       --env <name> / --var k=v  Environment & variable overrides
 
 EXAMPLES:
-  pulse get https://api.example.com/users --pick '.items[0:5].{id,name}'
-  pulse get --no-redirect -v https://example.com
-  pulse get --meta https://example.com`)
+` + requestHelpExamples(usageCmd))
+		return true
+
+	case "tui":
+		fmt.Println(`Usage: pulse [tui]
+
+Launch Pulse's interactive mouse + keyboard terminal UI (Postman-like TUI).
+
+SHORTCUTS:
+  Enter           Send request / run selected test
+  Ctrl+K          Command Palette (all actions & update check)
+  Ctrl+B          Toggle Headers & Body drawer
+  Ctrl+O          Edit multiline body in $EDITOR
+  Ctrl+S          Save/update request in active .pulse.yaml
+  Ctrl+T          Cycle HTTP method (GET/POST/PUT/PATCH/DELETE/HEAD)
+  Ctrl+F          Offline JSON filter (--pick)
+  Ctrl+E          Switch environment & inspect masked vars
+  Ctrl+Y          Copy current response view to clipboard
+  1-4 / F1-F4     Switch views: Send · Tests · History · MCP`)
 		return true
 
 	case "inspect":
@@ -317,4 +338,35 @@ Set PULSE_NO_UPDATE_CHECK=1 or DO_NOT_TRACK=1 to disable interactive update remi
 		return true
 	}
 	return false
+}
+
+func requestHelpExamples(cmd string) string {
+	switch cmd {
+	case "post":
+		return `  pulse post https://api.example.com/users -j '{"name":"Ada","role":"admin"}'
+  pulse post https://api.example.com/upload -F file=@report.pdf -F note="Q4"
+  pulse post https://api.example.com/token --data-urlencode grant_type=client_credentials`
+	case "put":
+		return `  pulse put https://api.example.com/users/42 -j '{"name":"Ada","active":true}'
+  pulse put https://api.example.com/files/archive.tar.gz -T archive.tar.gz`
+	case "patch":
+		return `  pulse patch https://api.example.com/users/42 -j '{"status":"active"}'
+  pulse patch https://api.example.com/orders/7 -H "Authorization: Bearer {{API_TOKEN}}" -j '{"qty":2}'`
+	case "delete":
+		return `  pulse delete https://api.example.com/users/42 -H "Authorization: Bearer {{API_TOKEN}}"
+  pulse delete https://api.example.com/sessions/cur --status-only`
+	case "head":
+		return `  pulse head https://example.com
+  pulse head --no-redirect https://example.com/old-path
+  pulse -I https://api.example.com/health`
+	case "options":
+		return `  pulse options https://api.example.com/v1/items -H "Origin: https://app.example.com" --headers all`
+	case "req":
+		return `  pulse req -X POST https://api.example.com/users -j '{"name":"Ada"}'
+  pulse req -sSL https://api.example.com/items --pick '.items[0:5].{id,name}'`
+	default:
+		return `  pulse get https://api.example.com/users --pick '.items[0:5].{id,name}'
+  pulse get --no-redirect -v https://example.com
+  pulse get --meta https://example.com`
+	}
 }

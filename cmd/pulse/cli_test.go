@@ -191,6 +191,10 @@ func TestCLISubcommandHelpNoRedirectMetaAndRegexGrep(t *testing.T) {
 		want string
 	}{
 		{[]string{"get", "--help"}, "--no-redirect"},
+		{[]string{"post", "-h"}, "pulse post https://"},
+		{[]string{"delete", "--help"}, "pulse delete https://"},
+		{[]string{"tui", "--help"}, "Command Palette"},
+		{[]string{"help", "inspect"}, "--meta"},
 		{[]string{"inspect", "--help"}, "--meta"},
 		{[]string{"run", "-h"}, "--junit"},
 		{[]string{"ws", "--help"}, "--send"},
@@ -200,6 +204,10 @@ func TestCLISubcommandHelpNoRedirectMetaAndRegexGrep(t *testing.T) {
 		if code != agent.ExitOK || !strings.Contains(out, tc.want) {
 			t.Fatalf("help for %v failed: code=%d want=%q out=%q", tc.args, code, tc.want, out)
 		}
+	}
+	// Ensure `pulse post -h` does not show `pulse get` examples.
+	if _, out := captureStdout(t, func() int { return run([]string{"post", "-h"}) }); strings.Contains(out, "pulse get ") {
+		t.Fatalf("pulse post -h should not show pulse get examples:\n%s", out)
 	}
 
 	// 2. --no-redirect alias stops 307 redirect, --meta extracts HTML <head>, and --grep supports regex alternation
