@@ -44,7 +44,20 @@ func LoadRaw(ctx context.Context, source string) ([]byte, error) {
 		}
 		return raw, nil
 	}
-	return os.ReadFile(source)
+	f, err := os.Open(source)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const maxSpecBytes = 16 * 1024 * 1024
+	raw, err := io.ReadAll(io.LimitReader(f, maxSpecBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxSpecBytes {
+		return nil, fmt.Errorf("spec file %q exceeds %d-byte limit", source, maxSpecBytes)
+	}
+	return raw, nil
 }
 
 // GenerateCollection converts an OpenAPI 3.x / Swagger 2.0 specification (JSON or YAML)

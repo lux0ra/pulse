@@ -4,24 +4,32 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/store"
 )
 
 // Options controls how Analyze shrinks an HTTP response body.
 type Options struct {
-	MaxTokens  int
-	HeaderMode HeaderMode
-	SchemaOnly bool
-	DOM        bool
-	Meta       bool
-	Pick       string
-	Raw        bool
+	MaxTokens   int
+	HeaderMode  HeaderMode
+	SchemaOnly  bool
+	DOM         bool
+	Meta        bool
+	Extract     string // SPA data extraction mode: auto, next, nuxt, ld+json, state, json
+	Links       bool   // extract deduplicated links table from HTML
+	LinksFilter string // "", "internal", "external"
+	Forms       bool   // extract compact form action/method/fields from HTML
+	MaxEvents   int    // cap SSE/NDJSON events when > 0 (for live streams)
+	Pick        string
+	Raw         bool
 }
 
 // Analysis holds the token-optimized representation of a response.
@@ -35,6 +43,8 @@ type Analysis struct {
 	Picked     string     `json:"picked,omitempty"`
 	Text       string     `json:"text,omitempty"`
 	Truncated  bool       `json:"truncated,omitempty"`
+	MatchCount int        `json:"match_count,omitempty"`
+	HasCount   bool       `json:"-"`
 }
 
 // Analyze consumes body in a streaming fashion and returns a compact Analysis.
@@ -53,15 +63,27 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		return res, nil
 	}
 
-	// Peek first 512 bytes to detect empty/binary/JSON/HTML even when Content-Type is missing or wrong.
+	ct := strings.ToLower(meta.ContentType)
 	br := bufio.NewReaderSize(body, 32*1024)
-	peek, _ := br.Peek(512)
+	// Fast-path known live streaming types with Peek(1) instead of Peek(512) so low-volume
+	// live SSE/NDJSON streams with --max-events do not stall waiting for 512 bytes.
+	isStreamCT := strings.Contains(ct, "text/event-stream") ||
+		strings.Contains(ct, "ndjson") ||
+		strings.Contains(ct, "x-json-stream") ||
+		strings.Contains(ct, "jsonl") ||
+		strings.Contains(ct, "json-lines")
+	var peek []byte
+	if !opts.Raw && isStreamCT {
+		peek, _ = br.Peek(1)
+	} else {
+		// Peek first 512 bytes to detect empty/binary/JSON/HTML even when Content-Type is missing or wrong.
+		peek, _ = br.Peek(512)
+	}
 	if len(peek) == 0 {
 		res.Kind = "empty"
 		return res, nil
 	}
 
-	ct := strings.ToLower(meta.ContentType)
 	kind := detectKind(ct, peek)
 	res.Kind = kind
 
@@ -80,18 +102,39 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		return res, nil
 	}
 
-	switch kind {
-	case "json":
+	if kind != "html" {
 		if opts.Meta {
-			res.ErrorHint = "meta error: --meta is only supported for HTML responses (got json)"
+			res.ErrorHint = fmt.Sprintf("meta error: --meta is only supported for HTML responses (got %s)", kind)
 			return res, nil
 		}
+		if opts.Extract != "" {
+			res.ErrorHint = fmt.Sprintf("extract error: --extract is only supported for HTML responses (got %s)", kind)
+			return res, nil
+		}
+		if opts.Links {
+			res.ErrorHint = fmt.Sprintf("links error: --links is only supported for HTML responses (got %s)", kind)
+			return res, nil
+		}
+		if opts.Forms {
+			res.ErrorHint = fmt.Sprintf("forms error: --forms is only supported for HTML responses (got %s)", kind)
+			return res, nil
+		}
+	}
+	if opts.Pick != "" && kind != "json" && kind != "html" && kind != "xml" {
+		res.ErrorHint = fmt.Sprintf("pick error: --pick is supported for JSON, HTML (CSS selector), and XML (tag/path) responses (got %s); use --grep", kind)
+		return res, nil
+	}
+
+	switch kind {
+	case "json":
 		if opts.Pick != "" {
 			val, err := Pick(br, opts.Pick)
 			if err != nil {
 				res.ErrorHint = "pick error: " + err.Error()
 				return res, nil
 			}
+			res.MatchCount = pickedValueCount(val)
+			res.HasCount = true
 			res.Picked = FormatPickedCompactOrdered(val, ExtractProjectColumns(opts.Pick))
 			return res, nil
 		}
@@ -114,26 +157,62 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		}
 		return res, nil
 
-	default:
-		if opts.Meta && kind != "html" {
-			res.ErrorHint = fmt.Sprintf("meta error: --meta is only supported for HTML responses (got %s)", kind)
-			return res, nil
-		}
-		if opts.Pick != "" && kind != "html" && kind != "xml" {
-			res.ErrorHint = fmt.Sprintf("pick error: --pick is supported for JSON, HTML (CSS selector), and XML (tag/path) responses (got %s); use --grep", kind)
-			return res, nil
-		}
-	}
-
-	switch kind {
 	case "html":
+		if opts.Extract != "" {
+			ex, err := ExtractSPA(br, opts.Extract)
+			if err != nil {
+				res.ErrorHint = "extract error: " + err.Error()
+				return res, nil
+			}
+			if len(ex.JSONBytes) == 0 {
+				res.Text = FormatSPADiagnostics(ex, opts.Extract)
+				return res, nil
+			}
+			if opts.Pick != "" {
+				val, err := Pick(bytes.NewReader(ex.JSONBytes), opts.Pick)
+				if err != nil {
+					res.ErrorHint = fmt.Sprintf("pick error on %s: %v", ex.Source, err)
+					return res, nil
+				}
+				res.MatchCount = pickedValueCount(val)
+				res.HasCount = true
+				res.Picked = fmt.Sprintf("[%s] %s", ex.Source, FormatPickedCompactOrdered(val, ExtractProjectColumns(opts.Pick)))
+				return res, nil
+			}
+			sum, err := SummarizeJSONStream(bytes.NewReader(ex.JSONBytes))
+			if err != nil {
+				res.Text = readTextPreview(bytes.NewReader(ex.JSONBytes), 1200)
+				return res, nil
+			}
+			res.Schema = fmt.Sprintf("[%s %s] %s", ex.Source, humanBytes(int64(len(ex.JSONBytes))), sum.Schema)
+			if !opts.SchemaOnly {
+				res.Sample = sum.Sample
+			}
+			return res, nil
+		}
+		if opts.Links {
+			txt, cnt := extractHTMLLinksCount(br, meta.URL, opts.LinksFilter, 80)
+			res.Text = txt
+			res.MatchCount = cnt
+			res.HasCount = true
+			return res, nil
+		}
+		if opts.Forms {
+			txt, cnt := extractHTMLFormsCount(br, meta.URL)
+			res.Text = txt
+			res.MatchCount = cnt
+			res.HasCount = true
+			return res, nil
+		}
 		if opts.Pick != "" {
-			picked, err := PickHTML(br, opts.Pick)
+			picked, cnt, err := pickHTMLCount(br, opts.Pick)
 			if err != nil {
 				res.ErrorHint = "pick error: " + err.Error()
 				return res, nil
 			}
 			res.Picked = picked
+			res.MatchCount = cnt
+			res.HasCount = true
 			return res, nil
 		}
 		maxChars := 3000
@@ -151,11 +230,11 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 		return res, nil
 
 	case "sse":
-		res.Text = SummarizeSSE(br)
+		res.Text = SummarizeSSELimit(br, opts.MaxEvents)
 		return res, nil
 
 	case "ndjson":
-		res.Text = SummarizeNDJSON(br)
+		res.Text = SummarizeNDJSONLimit(br, opts.MaxEvents)
 		return res, nil
 
 	case "csv":
@@ -164,12 +243,14 @@ func Analyze(meta store.EntryMeta, body io.Reader, opts Options) (*Analysis, err
 
 	case "xml":
 		if opts.Pick != "" {
-			picked, err := PickXML(br, opts.Pick)
+			picked, cnt, err := pickXMLCount(br, opts.Pick)
 			if err != nil {
 				res.ErrorHint = "pick error: " + err.Error()
 				return res, nil
 			}
 			res.Picked = picked
+			res.MatchCount = cnt
+			res.HasCount = true
 			return res, nil
 		}
 		maxChars := 2400
@@ -516,6 +597,154 @@ func formatGrepSnippet(line string, matchIdx, patLen int) string {
 		snippet += "..."
 	}
 	return snippet
+}
+
+func pickedValueCount(val any) int {
+	if val == nil {
+		return 0
+	}
+	if arr, ok := val.([]any); ok {
+		return len(arr)
+	}
+	return 1
+}
+
+// ParseLinesRange parses `--lines` specs like "10:40", ":25", "50:", or "20".
+func ParseLinesRange(spec string) (int, int, error) {
+	spec = strings.TrimSpace(spec)
+	if loStr, hiStr, ok := strings.Cut(spec, ":"); ok {
+		lo, hi := 1, 0
+		if strings.TrimSpace(loStr) != "" {
+			v, err := strconv.Atoi(strings.TrimSpace(loStr))
+			if err != nil || v < 1 {
+				return 0, 0, fmt.Errorf("invalid --lines start %q", loStr)
+			}
+			lo = v
+		}
+		if strings.TrimSpace(hiStr) != "" {
+			v, err := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err != nil || v < lo {
+				return 0, 0, fmt.Errorf("invalid --lines end %q", hiStr)
+			}
+			hi = v
+		}
+		return lo, hi, nil
+	}
+	n, err := strconv.Atoi(spec)
+	if err != nil || n < 1 {
+		return 0, 0, fmt.Errorf("invalid --lines %q (want start:end, e.g. 10:40)", spec)
+	}
+	return 1, n, nil
+}
+
+// SliceLines streams r in O(1) RAM and returns 1-indexed lines [start..end] (end <= 0 means until EOF or maxLines),
+// plus the total line count in the stream.
+func SliceLines(r io.Reader, start, end int) ([]string, int) {
+	if start < 1 {
+		start = 1
+	}
+	br := bufio.NewReaderSize(r, 64*1024)
+	var out []string
+	lineNum := 0
+	for {
+		inRange := lineNum+1 >= start && (end <= 0 || lineNum+1 <= end) && len(out) < 400
+		capBytes := 1
+		if inRange {
+			capBytes = 1024
+		}
+		raw, trunc, err := readLineBounded(br, capBytes)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		lineNum++
+		if inRange {
+			trimmed := string(raw)
+			if len(trimmed) > 400 {
+				trimmed = SafeUTF8Slice(trimmed, 397) + "..."
+			} else if trunc {
+				trimmed += "..."
+			}
+			out = append(out, fmt.Sprintf("L%d: %s", lineNum, trimmed))
+		}
+		if err != nil {
+			break
+		}
+	}
+	return out, lineNum
+}
+
+// TailLines returns the last n lines from r in O(n) bounded memory plus total line count.
+func TailLines(r io.Reader, n int) ([]string, int) {
+	if n <= 0 {
+		n = 20
+	}
+	if n > 400 {
+		n = 400
+	}
+	br := bufio.NewReaderSize(r, 64*1024)
+	ring := make([]string, 0, n)
+	lineNum := 0
+	for {
+		raw, trunc, err := readLineBounded(br, 1024)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		lineNum++
+		trimmed := string(raw)
+		if len(trimmed) > 400 {
+			trimmed = SafeUTF8Slice(trimmed, 397) + "..."
+		} else if trunc {
+			trimmed += "..."
+		}
+		entry := fmt.Sprintf("L%d: %s", lineNum, trimmed)
+		if len(ring) < n {
+			ring = append(ring, entry)
+		} else {
+			copy(ring, ring[1:])
+			ring[n-1] = entry
+		}
+		if err != nil {
+			break
+		}
+	}
+	return ring, lineNum
+}
+
+// FormatSetCookies parses Set-Cookie headers into a compact, secret-safe attribute table
+// (name, domain, path, flags: HttpOnly/Secure/SameSite/Max-Age) for auth debugging.
+func FormatSetCookies(headers map[string][]string) string {
+	var rawCookies []string
+	for k, vals := range headers {
+		if strings.EqualFold(k, "Set-Cookie") {
+			rawCookies = append(rawCookies, vals...)
+		}
+	}
+	if len(rawCookies) == 0 {
+		return "cookies: (none)"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "cookies (%d): name | attrs", len(rawCookies))
+	for _, sc := range rawCookies {
+		parts := strings.Split(sc, ";")
+		name := strings.TrimSpace(parts[0])
+		if eq := strings.IndexByte(name, '='); eq > 0 {
+			name = strings.TrimSpace(name[:eq])
+		}
+		name = security.StripANSI(name)
+		var attrs []string
+		for _, p := range parts[1:] {
+			p = security.StripANSI(strings.TrimSpace(p))
+			if p != "" {
+				attrs = append(attrs, p)
+			}
+		}
+		attrStr := "-"
+		if len(attrs) > 0 {
+			attrStr = strings.Join(attrs, "; ")
+		}
+		fmt.Fprintf(&b, "\n  %s | %s", name, attrStr)
+	}
+	return b.String()
 }
 
 // EstimateRawTokens returns the single canonical estimate of raw curl -i tokens for a response

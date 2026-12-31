@@ -29,9 +29,14 @@ type xmlPickQuery struct {
 //   - `url.{loc,lastmod}`, `.item[0:10].{title,link}`
 //   - `link@href`, `entry.link@href`, `loc[0:20]`
 func PickXML(r io.Reader, expr string) (string, error) {
+	out, _, err := pickXMLCount(r, expr)
+	return out, err
+}
+
+func pickXMLCount(r io.Reader, expr string) (string, int, error) {
 	q, err := parseXMLPickQuery(expr)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	dec := xml.NewDecoder(io.LimitReader(r, maxXMLPickBytes))
@@ -155,7 +160,7 @@ func matchXMLPathSuffix(stack []string, want []string) bool {
 	return true
 }
 
-func pickXMLValues(dec *xml.Decoder, q xmlPickQuery, expr string) (string, error) {
+func pickXMLValues(dec *xml.Decoder, q xmlPickQuery, expr string) (string, int, error) {
 	var (
 		stack      []string
 		capturing  bool
@@ -225,7 +230,7 @@ func pickXMLValues(dec *xml.Decoder, q xmlPickQuery, expr string) (string, error
 	}
 
 	if totalMatch == 0 {
-		return fmt.Sprintf("(0 matches for %q)", expr), nil
+		return fmt.Sprintf("(0 matches for %q)", expr), 0, nil
 	}
 	out := strings.Join(values, "\n")
 	shownTotal := totalMatch
@@ -242,10 +247,10 @@ func pickXMLValues(dec *xml.Decoder, q xmlPickQuery, expr string) (string, error
 	if shownTotal > len(values) {
 		out += fmt.Sprintf("\n...(+%d more)", shownTotal-len(values))
 	}
-	return out, nil
+	return out, shownTotal, nil
 }
 
-func pickXMLTable(dec *xml.Decoder, q xmlPickQuery, expr string) (string, error) {
+func pickXMLTable(dec *xml.Decoder, q xmlPickQuery, expr string) (string, int, error) {
 	// Parse each projected field into tag + optional @attr
 	type fieldSpec struct {
 		label string
@@ -321,13 +326,13 @@ func pickXMLTable(dec *xml.Decoder, q xmlPickQuery, expr string) (string, error)
 			}
 		}
 		if total == 0 {
-			return fmt.Sprintf("(0 matches for %q)", expr), nil
+			return fmt.Sprintf("(0 matches for %q)", expr), 0, nil
 		}
 		out := strings.Join(lines, "\n")
 		if total > len(lines) {
 			out += fmt.Sprintf("\n...(+%d more)", total-len(lines))
 		}
-		return out, nil
+		return out, total, nil
 	}
 
 	// Container projection (e.g. `url.{loc,lastmod}`) -> pipe-delimited table
@@ -418,7 +423,7 @@ func pickXMLTable(dec *xml.Decoder, q xmlPickQuery, expr string) (string, error)
 	}
 
 	if totalRows == 0 {
-		return fmt.Sprintf("(0 matches for %q)", expr), nil
+		return fmt.Sprintf("(0 matches for %q)", expr), 0, nil
 	}
 	var b strings.Builder
 	headers := make([]string, len(specs))
@@ -430,8 +435,19 @@ func pickXMLTable(dec *xml.Decoder, q xmlPickQuery, expr string) (string, error)
 		b.WriteByte('\n')
 		b.WriteString(strings.Join(r, " | "))
 	}
-	if totalRows > len(rows) && (!q.sliceSet || q.sliceHi < 0) {
-		fmt.Fprintf(&b, "\n...(+%d more rows)", totalRows-len(rows))
+	shownTotal := totalRows
+	if q.sliceSet {
+		hi := totalRows
+		if q.sliceHi >= 0 && q.sliceHi < hi {
+			hi = q.sliceHi
+		}
+		shownTotal = hi - q.sliceLo
+		if shownTotal < 0 {
+			shownTotal = 0
+		}
 	}
-	return b.String(), nil
+	if shownTotal > len(rows) {
+		fmt.Fprintf(&b, "\n...(+%d more rows)", shownTotal-len(rows))
+	}
+	return b.String(), shownTotal, nil
 }

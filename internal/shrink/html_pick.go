@@ -42,17 +42,22 @@ type cssSelector struct {
 // tag, #id, .class, attribute filters (`[k]`, `[k=v]`, `[k^=v]`, `[k$=v]`, `[k*=v]`, `[k~=v]`),
 // and optional value extractors (`@href`, `::attr(content)`, `::text`).
 func PickHTML(r io.Reader, expr string) (string, error) {
+	out, _, err := pickHTMLCount(r, expr)
+	return out, err
+}
+
+func pickHTMLCount(r io.Reader, expr string) (string, int, error) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
-		return "", fmt.Errorf("empty HTML selector")
+		return "", 0, fmt.Errorf("empty HTML selector")
 	}
 	sels, err := parseCSSSelectorList(expr)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	doc, err := html.Parse(io.LimitReader(r, maxHTMLPickBytes))
 	if err != nil {
-		return "", fmt.Errorf("parse HTML: %w", err)
+		return "", 0, fmt.Errorf("parse HTML: %w", err)
 	}
 
 	var (
@@ -88,13 +93,13 @@ func PickHTML(r io.Reader, expr string) (string, error) {
 	walk(doc)
 
 	if total == 0 {
-		return fmt.Sprintf("(0 matches for %q)", expr), nil
+		return fmt.Sprintf("(0 matches for %q)", expr), 0, nil
 	}
 	out := strings.Join(lines, "\n")
 	if total > len(lines) {
 		out += fmt.Sprintf("\n...(+%d more matches)", total-len(lines))
 	}
-	return out, nil
+	return out, total, nil
 }
 
 func parseCSSSelectorList(expr string) ([]cssSelector, error) {

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lux0ra/pulse/internal/security"
 )
 
 // DNSResult holds compact DNS lookup records for a domain.
@@ -57,7 +59,7 @@ func ParseConnectToSpec(spec string) (srcHostPort, dstHostPort string, err error
 	if len(parts) != 4 {
 		return "", "", fmt.Errorf("invalid --connect-to %q (want host1:port1:host2:port2)", spec)
 	}
-	h1 := strings.ToLower(strings.TrimSpace(parts[0]))
+	h1 := strings.ToLower(strings.Trim(strings.TrimSpace(parts[0]), "[]"))
 	p1 := strings.TrimSpace(parts[1])
 	h2 := strings.Trim(strings.TrimSpace(parts[2]), "[]")
 	p2 := strings.TrimSpace(parts[3])
@@ -133,7 +135,10 @@ func LookupConnectTo(connectTo map[string]string, addr string) (string, bool) {
 	keys := []string{lh + ":" + p, lh + ":*", "*:" + p, "*:*"}
 	for _, k := range keys {
 		if dst, ok := connectTo[k]; ok {
-			dh, dp, _ := strings.Cut(dst, ":")
+			dh, dp := dst, ""
+			if idx := strings.LastIndexByte(dst, ':'); idx >= 0 {
+				dh, dp = dst[:idx], dst[idx+1:]
+			}
 			if dh == "" {
 				dh = h
 			}
@@ -173,9 +178,7 @@ func BuildResolver(dnsServer string) *net.Resolver {
 	}
 }
 
-// SanitizeAcceptEncoding removes unsupported compression tokens (like br, zstd) from
-// user-supplied Accept-Encoding headers (e.g. pasted from Chrome DevTools) so servers
-// respond with gzip/deflate that Pulse transparently decodes.
+// SanitizeAcceptEncoding keeps only encodings Pulse decodes transparently (gzip, deflate, br, zstd, identity).
 func SanitizeAcceptEncoding(val string) string {
 	parts := strings.Split(val, ",")
 	var kept []string
@@ -186,12 +189,12 @@ func SanitizeAcceptEncoding(val string) string {
 		}
 		name, _, _ := strings.Cut(token, ";")
 		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "gzip", "x-gzip", "deflate", "identity":
+		case "gzip", "x-gzip", "deflate", "br", "zstd", "identity":
 			kept = append(kept, token)
 		}
 	}
 	if len(kept) == 0 {
-		return "gzip, deflate"
+		return "gzip, deflate, br, zstd"
 	}
 	return strings.Join(kept, ", ")
 }
@@ -322,24 +325,24 @@ func LookupDNSWithTimeout(ctx context.Context, domain, dnsServer string, timeout
 // FormatCompact renders DNS records in 4-6 ultra-compact lines (saving ~85% tokens vs raw dig).
 func (d *DNSResult) FormatCompact() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "dns: %s · %dms", d.Domain, d.Duration)
+	fmt.Fprintf(&b, "dns: %s · %dms", security.StripANSI(d.Domain), d.Duration)
 	if d.Server != "" {
-		fmt.Fprintf(&b, " · server=%s", d.Server)
+		fmt.Fprintf(&b, " · server=%s", security.StripANSI(d.Server))
 	}
 	if len(d.A) > 0 {
-		fmt.Fprintf(&b, "\nA:     %s", strings.Join(d.A, ", "))
+		fmt.Fprintf(&b, "\nA:     %s", security.StripANSI(strings.Join(d.A, ", ")))
 	}
 	if len(d.AAAA) > 0 {
-		fmt.Fprintf(&b, "\nAAAA:  %s", strings.Join(d.AAAA, ", "))
+		fmt.Fprintf(&b, "\nAAAA:  %s", security.StripANSI(strings.Join(d.AAAA, ", ")))
 	}
 	if d.CNAME != "" {
-		fmt.Fprintf(&b, "\nCNAME: %s", d.CNAME)
+		fmt.Fprintf(&b, "\nCNAME: %s", security.StripANSI(d.CNAME))
 	}
 	if len(d.NS) > 0 {
-		fmt.Fprintf(&b, "\nNS:    %s", strings.Join(d.NS, ", "))
+		fmt.Fprintf(&b, "\nNS:    %s", security.StripANSI(strings.Join(d.NS, ", ")))
 	}
 	if len(d.MX) > 0 {
-		fmt.Fprintf(&b, "\nMX:    %s", strings.Join(d.MX, ", "))
+		fmt.Fprintf(&b, "\nMX:    %s", security.StripANSI(strings.Join(d.MX, ", ")))
 	}
 	if len(d.TXT) > 0 {
 		shown := d.TXT
@@ -349,6 +352,7 @@ func (d *DNSResult) FormatCompact() string {
 			shown = shown[:6]
 		}
 		for i, t := range shown {
+			t = security.StripANSI(t)
 			if len(t) > 200 {
 				t = safeUTF8Truncate(t, 197) + "..."
 			}

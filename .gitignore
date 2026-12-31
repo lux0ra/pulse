@@ -12,6 +12,7 @@
 .env.local
 .env.*.local
 AGENTS.md
+graphify-out/
 
 # OS / Editor
 .DS_Store

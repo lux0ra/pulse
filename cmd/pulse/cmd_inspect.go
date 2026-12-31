@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -20,16 +21,25 @@ import (
 func cmdInspect(args []string) int {
 	args = expandEqFlags(args)
 	var (
-		ref        = "@last"
-		hasRef     = false
-		pickExpr   = ""
-		grepPat    = ""
-		grepRegex  = false
-		grepFixed  = false
-		schemaOnly = false
-		domMode    = false
-		metaMode   = false
-		rawOut     = false
+		ref         = "@last"
+		hasRef      = false
+		pickExpr    = ""
+		grepPat     = ""
+		grepRegex   = false
+		grepFixed   = false
+		schemaOnly  = false
+		domMode     = false
+		metaMode    = false
+		extractMode = ""
+		linksMode   = false
+		linksFilter = ""
+		formsMode   = false
+		linesSpec   = ""
+		headLines   = 0
+		tailLines   = 0
+		countOnly   = false
+		cookiesOnly = false
+		rawOut      = false
 		rawBodyOut = false
 		prettyOut  = false
 		outputFile = ""
@@ -80,6 +90,55 @@ func cmdInspect(args []string) int {
 			domMode = true
 		case a == "--meta":
 			metaMode = true
+		case a == "--spa":
+			extractMode = "auto"
+		case a == "--extract":
+			if i+1 < len(args) && isExtractModeToken(args[i+1]) {
+				i++
+				extractMode = args[i]
+			} else {
+				extractMode = "auto"
+			}
+		case a == "--links":
+			linksMode = true
+		case a == "--internal":
+			linksMode = true
+			linksFilter = "internal"
+		case a == "--external":
+			linksMode = true
+			linksFilter = "external"
+		case a == "--forms":
+			formsMode = true
+		case a == "--lines":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --lines (e.g. 10:40)")
+			}
+			linesSpec = v
+		case a == "--head-lines":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --head-lines")
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return usageErr("invalid --head-lines: " + v)
+			}
+			headLines = n
+		case a == "--tail-lines":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --tail-lines")
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return usageErr("invalid --tail-lines: " + v)
+			}
+			tailLines = n
+		case a == "--count":
+			countOnly = true
+		case a == "--cookies":
+			cookiesOnly = true
 		case a == "--raw":
 			rawOut = true
 		case a == "--raw-body" || a == "--body-only":
@@ -153,29 +212,27 @@ func cmdInspect(args []string) int {
 			}
 		}
 		var written int64
-		if pickExpr != "" {
-			val, err := shrink.Pick(f, pickExpr)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
+		if pickExpr != "" || extractMode != "" {
+			outBytes, pErr := extractInspectPayload(meta, f, pickExpr, extractMode, prettyOut)
+			if pErr != nil {
+				fmt.Fprintln(os.Stderr, pErr)
 				return agent.ExitUsage
 			}
-			var outBytes []byte
-			if prettyOut {
-				outBytes, err = json.MarshalIndent(val, "", "  ")
-			} else {
-				outBytes, err = json.Marshal(val)
+			if !bytes.HasSuffix(outBytes, []byte("\n")) {
+				outBytes = append(outBytes, '\n')
 			}
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 1
-			}
-			outBytes = append(outBytes, '\n')
 			if err := os.WriteFile(outputFile, outBytes, 0o644); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				return 1
 			}
 			written = int64(len(outBytes))
-			fmt.Printf("saved: %s (%s, pick=%s, from %s)\n", outputFile, formatWatchBytes(written), pickExpr, meta.ID)
+			label := pickExpr
+			if label == "" {
+				label = "extract=" + extractMode
+			} else {
+				label = "pick=" + label
+			}
+			fmt.Printf("saved: %s (%s, %s, from %s)\n", outputFile, formatWatchBytes(written), label, meta.ID)
 			return agent.ExitOK
 		}
 		if prettyOut {
@@ -216,25 +273,15 @@ func cmdInspect(args []string) int {
 		return agent.ExitOK
 	}
 
-	// Raw pipeable stdout (--raw-body / --body-only): clean body or picked JSON without wrappers.
+	// Raw pipeable stdout (--raw-body / --body-only): clean body or picked/extracted payload without wrappers.
 	if rawBodyOut {
-		if pickExpr != "" {
-			val, err := shrink.Pick(f, pickExpr)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
+		if pickExpr != "" || extractMode != "" {
+			outBytes, pErr := extractInspectPayload(meta, f, pickExpr, extractMode, prettyOut)
+			if pErr != nil {
+				fmt.Fprintln(os.Stderr, pErr)
 				return agent.ExitUsage
 			}
-			var outBytes []byte
-			if prettyOut {
-				outBytes, err = json.MarshalIndent(val, "", "  ")
-			} else {
-				outBytes, err = json.Marshal(val)
-			}
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 1
-			}
-			fmt.Println(string(outBytes))
+			fmt.Println(strings.TrimRight(string(outBytes), "\n"))
 			return agent.ExitOK
 		}
 		if _, err := io.Copy(os.Stdout, f); err != nil {
@@ -244,20 +291,16 @@ func cmdInspect(args []string) int {
 		return agent.ExitOK
 	}
 
-	// Pretty-printed JSON output directly to terminal (--pretty).
+	// Pretty-printed JSON/payload output directly to terminal (--pretty).
 	if prettyOut {
 		var formatted []byte
-		if pickExpr != "" {
-			val, err := shrink.Pick(f, pickExpr)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
+		if pickExpr != "" || extractMode != "" {
+			outBytes, pErr := extractInspectPayload(meta, f, pickExpr, extractMode, true)
+			if pErr != nil {
+				fmt.Fprintln(os.Stderr, pErr)
 				return agent.ExitUsage
 			}
-			formatted, err = json.MarshalIndent(val, "", "  ")
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 1
-			}
+			formatted = outBytes
 		} else {
 			raw, err := io.ReadAll(io.LimitReader(f, 16*1024*1024))
 			if err != nil {
@@ -279,6 +322,40 @@ func cmdInspect(args []string) int {
 		return agent.ExitOK
 	}
 
+	if cookiesOnly {
+		fmt.Println(security.WrapUntrusted(shrink.FormatSetCookies(meta.Headers), security.NewNonce()))
+		return agent.ExitOK
+	}
+
+	if linesSpec != "" || headLines > 0 || tailLines > 0 {
+		var (
+			lines []string
+			total int
+		)
+		if tailLines > 0 {
+			lines, total = shrink.TailLines(f, tailLines)
+		} else if headLines > 0 {
+			lines, total = shrink.SliceLines(f, 1, headLines)
+		} else {
+			start, end, pErr := shrink.ParseLinesRange(linesSpec)
+			if pErr != nil {
+				return usageErr(pErr.Error())
+			}
+			lines, total = shrink.SliceLines(f, start, end)
+		}
+		header := fmt.Sprintf("lines (%d shown / %d total) in %s", len(lines), total, meta.ID)
+		if len(lines) == 0 {
+			fmt.Println(header)
+			return agent.ExitOK
+		}
+		body := strings.Join(lines, "\n")
+		if maxTokens > 0 {
+			body, _ = shrink.TruncateToTokens(body, maxTokens, "\n...[truncated]")
+		}
+		fmt.Println(header + "\n" + security.WrapUntrusted(body, security.NewNonce()))
+		return agent.ExitOK
+	}
+
 	if grepPat != "" {
 		matches, total, gErr := shrink.GrepStreamWithOptions(f, grepPat, shrink.GrepOptions{
 			MaxMatches: 30,
@@ -287,6 +364,10 @@ func cmdInspect(args []string) int {
 		})
 		if gErr != nil {
 			return usageErr(gErr.Error())
+		}
+		if countOnly {
+			fmt.Println(total)
+			return agent.ExitOK
 		}
 		if jsonOut {
 			cleanMatches := make([]string, len(matches))
@@ -320,17 +401,25 @@ func cmdInspect(args []string) int {
 	}
 
 	a, err := shrink.Analyze(meta, f, shrink.Options{
-		MaxTokens:  maxTokens,
-		HeaderMode: headerMode,
-		SchemaOnly: schemaOnly,
-		DOM:        domMode,
-		Meta:       metaMode,
-		Pick:       pickExpr,
-		Raw:        rawOut,
+		MaxTokens:   maxTokens,
+		HeaderMode:  headerMode,
+		SchemaOnly:  schemaOnly,
+		DOM:         domMode,
+		Meta:        metaMode,
+		Extract:     extractMode,
+		Links:       linksMode,
+		LinksFilter: linksFilter,
+		Forms:       formsMode,
+		Pick:        pickExpr,
+		Raw:         rawOut,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	if countOnly && a != nil {
+		fmt.Println(countPickedItems(a))
+		return agent.ExitOK
 	}
 	fmt.Println(agent.FormatResponse(meta, a, agent.FormatOptions{
 		MaxTokens: maxTokens,
@@ -514,8 +603,85 @@ func cmdCache(args []string) int {
 			return 1
 		}
 		fmt.Println("cache cleared:", filepath.Clean(st.Dir()))
+	case "clear-history":
+		if err := st.ClearHistory(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("history cleared (token stats preserved)")
+	case "reset-stats":
+		if err := st.ResetStats(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("token stats reset (history preserved)")
 	default:
 		return usageErr("unknown cache subcommand: " + args[0])
 	}
 	return agent.ExitOK
+}
+
+// extractInspectPayload handles --pick and/or --extract for -o, --raw-body, and --pretty
+// across JSON, HTML (CSS selector / SPA JSON), and XML responses.
+func extractInspectPayload(meta store.EntryMeta, r io.Reader, pickExpr, extractMode string, pretty bool) ([]byte, error) {
+	if extractMode != "" {
+		ex, err := shrink.ExtractSPA(r, extractMode)
+		if err != nil {
+			return nil, err
+		}
+		if len(ex.JSONBytes) == 0 {
+			return []byte(shrink.FormatSPADiagnostics(ex, extractMode)), nil
+		}
+		if pickExpr != "" {
+			val, err := shrink.Pick(bytes.NewReader(ex.JSONBytes), pickExpr)
+			if err != nil {
+				return nil, err
+			}
+			if pretty {
+				return json.MarshalIndent(val, "", "  ")
+			}
+			return json.Marshal(val)
+		}
+		if pretty {
+			var buf bytes.Buffer
+			if json.Indent(&buf, bytes.TrimSpace(ex.JSONBytes), "", "  ") == nil {
+				return buf.Bytes(), nil
+			}
+		}
+		return ex.JSONBytes, nil
+	}
+
+	br := bufio.NewReaderSize(r, 32*1024)
+	peek, _ := br.Peek(512)
+	ct := strings.ToLower(meta.ContentType)
+	trimmed := bytes.ToLower(bytes.TrimSpace(bytes.TrimPrefix(peek, []byte{0xEF, 0xBB, 0xBF})))
+
+	isHTML := strings.Contains(ct, "html") || strings.Contains(ct, "xhtml") ||
+		bytes.HasPrefix(trimmed, []byte("<!doctype html")) || bytes.HasPrefix(trimmed, []byte("<html"))
+	isXML := !isHTML && (strings.Contains(ct, "xml") || strings.Contains(ct, "rss") || strings.Contains(ct, "atom") || strings.Contains(ct, "svg") ||
+		bytes.HasPrefix(trimmed, []byte("<?xml")) || bytes.HasPrefix(trimmed, []byte("<rss")) ||
+		bytes.HasPrefix(trimmed, []byte("<feed")) || bytes.HasPrefix(trimmed, []byte("<urlset")) || bytes.HasPrefix(trimmed, []byte("<svg")))
+
+	if isHTML {
+		out, err := shrink.PickHTML(br, pickExpr)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(out), nil
+	}
+	if isXML {
+		out, err := shrink.PickXML(br, pickExpr)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(out), nil
+	}
+	val, err := shrink.Pick(br, pickExpr)
+	if err != nil {
+		return nil, err
+	}
+	if pretty {
+		return json.MarshalIndent(val, "", "  ")
+	}
+	return json.Marshal(val)
 }

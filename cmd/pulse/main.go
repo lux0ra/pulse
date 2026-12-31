@@ -187,6 +187,10 @@ func dispatchCLI(args []string) int {
 		return cmdWatch(args[1:])
 	case "dns", "dig":
 		return cmdDNS(args[1:])
+	case "cert", "tls":
+		return cmdCert(args[1:])
+	case "replay":
+		return cmdReplay(args[1:])
 	case "from-curl":
 		return cmdFromCurl(args[1:])
 	case "import-postman", "from-postman":
@@ -333,6 +337,8 @@ USAGE:
   pulse load <url> [-n 50 -c 5] Fast concurrent latency & RPS check
   pulse watch <url> [-n 5 -i 1s] Live uncached API polling with per-tick diffs
   pulse dns <domain> [@1.1.1.1]  Compact DNS lookup (A/AAAA/CNAME/MX/NS/TXT)
+  pulse cert <host[:port]>       Compact TLS certificate chain & expiry check
+  pulse replay [@last] [flags]   Replay cached request with optional overrides
   pulse from-curl "curl ..."    Convert/run curl command (--yaml, --run)
   pulse import-postman <file>   Convert Postman v2.x JSON collection to YAML
   pulse import-har <file.har>   Convert browser DevTools HAR to clean YAML

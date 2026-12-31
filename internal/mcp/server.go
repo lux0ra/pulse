@@ -334,6 +334,11 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Schema          bool              `json:"schema"`
 			DOM             bool              `json:"dom"`
 			Meta            bool              `json:"meta"`
+			Extract         string            `json:"extract"`
+			Links           bool              `json:"links"`
+			Forms           bool              `json:"forms"`
+			Browser         bool              `json:"browser"`
+			MaxEvents       int               `json:"max_events"`
 			Trace           bool              `json:"trace"`
 			HeadersMode     string            `json:"headers_mode"`
 			OutputFile      string            `json:"output_file"`
@@ -420,14 +425,16 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			formFields = append(formFields, httpclient.FormField{Key: k, Value: expVal})
 		}
 		req := httpclient.Request{
-			Method:          a.Method,
-			URL:             collection.Interpolate(a.URL, vars),
-			Headers:         hdrs,
-			FormFields:      formFields,
-			FollowRedirects: follow,
-			Retries:         a.Retries,
-			Insecure:        a.Insecure,
-			OutputFile:      safeOutFile,
+			Method:            a.Method,
+			URL:               collection.Interpolate(a.URL, vars),
+			Headers:           hdrs,
+			FormFields:        formFields,
+			BrowserProfile:    a.Browser,
+			FollowRedirects:   follow,
+			Retries:           a.Retries,
+			Insecure:          a.Insecure,
+			OutputFile:        safeOutFile,
+			StopAfterConsumer: a.MaxEvents > 0,
 		}
 		if a.Body != "" {
 			exp := collection.Interpolate(a.Body, vars)
@@ -465,6 +472,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 				SchemaOnly: a.Schema,
 				DOM:        a.DOM,
 				Meta:       a.Meta,
+				Extract:    a.Extract,
+				Links:      a.Links,
+				Forms:      a.Forms,
+				MaxEvents:  a.MaxEvents,
 				Pick:       a.Pick,
 			})
 			analysis = an
@@ -524,6 +535,12 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			Schema    bool   `json:"schema"`
 			DOM       bool   `json:"dom"`
 			Meta      bool   `json:"meta"`
+			Extract   string `json:"extract"`
+			Links     bool   `json:"links"`
+			Forms     bool   `json:"forms"`
+			Lines     string `json:"lines"`
+			Count     bool   `json:"count"`
+			Cookies   bool   `json:"cookies"`
 			Trace     bool   `json:"trace"`
 			Headers   string `json:"headers"`
 			Raw       bool   `json:"raw"`
@@ -546,6 +563,19 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			return err.Error(), true
 		}
 		defer f.Close()
+		if a.Cookies {
+			return security.WrapUntrusted(shrink.FormatSetCookies(meta.Headers), security.NewNonce()), false
+		}
+		if a.Lines != "" {
+			lo, hi, pErr := shrink.ParseLinesRange(a.Lines)
+			if pErr != nil {
+				return pErr.Error(), true
+			}
+			lines, total := shrink.SliceLines(f, lo, hi)
+			body := strings.Join(lines, "\n")
+			body, _ = shrink.TruncateToTokens(body, a.MaxTokens, "\n...[truncated]")
+			return fmt.Sprintf("lines (%d/%d) in %s\n%s", len(lines), total, meta.ID, security.WrapUntrusted(body, security.NewNonce())), false
+		}
 		if a.Grep != "" {
 			matches, total, gErr := shrink.GrepStreamWithOptions(f, a.Grep, shrink.GrepOptions{
 				MaxMatches: 30,
@@ -554,6 +584,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			})
 			if gErr != nil {
 				return gErr.Error(), true
+			}
+			if a.Count {
+				return fmt.Sprintf("%d", total), false
 			}
 			body := strings.Join(matches, "\n")
 			if total > len(matches) {
@@ -568,11 +601,25 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			SchemaOnly: a.Schema,
 			DOM:        a.DOM,
 			Meta:       a.Meta,
+			Extract:    a.Extract,
+			Links:      a.Links,
+			Forms:      a.Forms,
 			Pick:       a.Pick,
 			Raw:        a.Raw,
 		})
 		if err != nil {
 			return err.Error(), true
+		}
+		if a.Count && an != nil {
+			if an.HasCount {
+				return fmt.Sprintf("%d", an.MatchCount), false
+			}
+			if an.Picked != "" {
+				if strings.HasPrefix(an.Picked, "(0 matches") {
+					return "0", false
+				}
+				return fmt.Sprintf("%d", strings.Count(strings.TrimSpace(an.Picked), "\n")+1), false
+			}
 		}
 		return agent.FormatResponse(meta, an, agent.FormatOptions{
 			MaxTokens: a.MaxTokens,
@@ -688,13 +735,21 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "invalid arguments: " + err.Error(), true
 		}
-		if strings.TrimSpace(a.Source) == "" {
+		src := strings.TrimSpace(a.Source)
+		if src == "" {
 			return "invalid arguments: source is required", true
+		}
+		if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+			validated, vErr := validateMCPOutputPath(src)
+			if vErr != nil {
+				return "source blocked by MCP sandbox: " + vErr.Error(), true
+			}
+			src = validated
 		}
 		if a.MaxTokens <= 0 {
 			a.MaxTokens = 600
 		}
-		doc, err := spec.Load(ctx, a.Source)
+		doc, err := spec.Load(ctx, src)
 		if err != nil {
 			return security.StripANSI(err.Error()), true
 		}
@@ -850,7 +905,12 @@ func toolDefinitions(allTools bool) []map[string]any {
 					"schema":           map[string]any{"type": "boolean", "description": "JSON schema only"},
 					"dom":              map[string]any{"type": "boolean", "description": "Compact HTML DOM skeleton + head SEO"},
 					"meta":             map[string]any{"type": "boolean", "description": "HTML head SEO/OG/canonical/robots"},
-					"trace":            map[string]any{"type": "boolean", "description": "Proto/IP/TLS/redirects/timings"},
+					"extract":          map[string]any{"type": "string", "description": "SPA JSON: auto|next|nuxt|ld+json|state|json"},
+					"links":            map[string]any{"type": "boolean", "description": "HTML links table"},
+					"forms":            map[string]any{"type": "boolean", "description": "HTML forms & hidden fields"},
+					"browser":          map[string]any{"type": "boolean", "description": "Chrome headers profile"},
+					"max_events":       map[string]any{"type": "integer", "description": "Cap live SSE/NDJSON events"},
+					"trace":            map[string]any{"type": "boolean", "description": "Proto/IP/TLS/req/redirects/timings"},
 					"headers_mode":     map[string]any{"type": "string", "description": "signal|all|none"},
 					"output_file":      map[string]any{"type": "string", "description": "Save raw body to cwd path"},
 					"follow_redirects": map[string]any{"type": "boolean"},
@@ -875,6 +935,12 @@ func toolDefinitions(allTools bool) []map[string]any {
 					"schema":     map[string]any{"type": "boolean"},
 					"dom":        map[string]any{"type": "boolean"},
 					"meta":       map[string]any{"type": "boolean", "description": "HTML head SEO/OG/canonical/robots"},
+					"extract":    map[string]any{"type": "string", "description": "SPA JSON: auto|next|nuxt|ld+json|state|json"},
+					"links":      map[string]any{"type": "boolean"},
+					"forms":      map[string]any{"type": "boolean"},
+					"lines":      map[string]any{"type": "string", "description": "Line slice e.g. 10:40"},
+					"count":      map[string]any{"type": "boolean", "description": "Match count only"},
+					"cookies":    map[string]any{"type": "boolean", "description": "Parsed Set-Cookie attrs"},
 					"trace":      map[string]any{"type": "boolean"},
 					"headers":    map[string]any{"type": "string", "description": "signal|all|none"},
 					"raw":        map[string]any{"type": "boolean"},
@@ -977,22 +1043,30 @@ func toolDefinitions(allTools bool) []map[string]any {
 }
 
 var blockedMCPPathSegments = map[string]bool{
-	".git":      true,
-	".ssh":      true,
-	".gnupg":    true,
-	".aws":      true,
-	".claude":   true,
-	".cursor":   true,
-	".codex":    true,
-	".gemini":   true,
-	".config":   true,
-	".env":      true,
-	".env.local": true,
-	".bashrc":   true,
-	".zshrc":    true,
-	".profile":  true,
-	".zprofile": true,
-	".bash_profile": true,
+	".git":             true,
+	".git-credentials": true,
+	".ssh":             true,
+	".gnupg":           true,
+	".aws":             true,
+	".docker":          true,
+	".kube":            true,
+	".claude":          true,
+	".cursor":          true,
+	".codex":           true,
+	".gemini":          true,
+	".config":          true,
+	".env":             true,
+	".env.local":       true,
+	".envrc":           true,
+	".npmrc":           true,
+	".pypirc":          true,
+	".netrc":           true,
+	".pgpass":          true,
+	".bashrc":          true,
+	".zshrc":           true,
+	".profile":         true,
+	".zprofile":        true,
+	".bash_profile":    true,
 }
 
 // validateMCPOutputPath restricts MCP output_file writes to non-hidden/non-sensitive paths
@@ -1065,12 +1139,12 @@ func (s *Server) loadEnvCached(red *security.Redactor) map[string]string {
 	vars = security.LoadProjectEnv(".", "", red)
 	var secrets [][2]string
 	for k, v := range vars {
-		if security.IsSensitiveKey(k) && len(v) >= 6 {
+		if security.IsSensitiveKey(k) && !security.LooksBenignEnvValue(v) {
 			secrets = append(secrets, [2]string{k, v})
 		}
 	}
 	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok && security.IsSensitiveKey(k) && len(v) >= 6 {
+		if k, v, ok := strings.Cut(kv, "="); ok && security.IsSensitiveKey(k) && !security.LooksBenignEnvValue(v) {
 			secrets = append(secrets, [2]string{k, v})
 		}
 	}

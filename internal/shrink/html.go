@@ -427,6 +427,8 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 		spaScriptTag string
 		spaScriptLen int
 		spaHints     []string
+		seenRSCHint  bool
+		seenStateHnt bool
 	)
 	totalNodes := 0
 	const maxNodes = 8000
@@ -680,6 +682,17 @@ func HTMLToDOM(r io.Reader, maxChars int) string {
 				continue
 			}
 			if len(skipStack) > 0 {
+				// Detect inline SPA hydration hints inside skipped <script> tags without storing body.
+				if skipStack[len(skipStack)-1] == "script" && len(spaHints) < 4 {
+					rawTxt := string(z.Text())
+					if !seenRSCHint && strings.Contains(rawTxt, "__next_f.push(") {
+						seenRSCHint = true
+						spaHints = append(spaHints, "next-rsc (__next_f.push detected; use --extract next)")
+					} else if !seenStateHnt && (strings.Contains(rawTxt, "window.__INITIAL_STATE__") || strings.Contains(rawTxt, "window.__remixContext") || strings.Contains(rawTxt, "window.__APOLLO_STATE__")) {
+						seenStateHnt = true
+						spaHints = append(spaHints, "spa-state (window.__* hydration detected; use --extract state)")
+					}
+				}
 				continue
 			}
 			if inHead {

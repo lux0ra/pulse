@@ -51,7 +51,16 @@ func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 // It detects common LLM streaming deltas (OpenAI/Anthropic/generic) and assembles the text,
 // saving 80-95% tokens vs raw chunk dumps.
 func SummarizeSSE(r io.Reader) string {
-	br := bufio.NewReaderSize(r, 32*1024)
+	return SummarizeSSELimit(r, 0)
+}
+
+// SummarizeSSELimit coalesces up to maxEvents SSE events (0 = unlimited) so infinite live streams
+// stop cleanly once the requested event budget is reached.
+func SummarizeSSELimit(r io.Reader, maxEvents int) string {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, 32*1024)
+	}
 
 	var (
 		events     int
@@ -62,6 +71,7 @@ func SummarizeSSE(r io.Reader) string {
 		firstData  string
 		lastData   string
 		errMsgs    []string
+		reachedCap bool
 	)
 
 	dispatch := func() {
@@ -93,9 +103,12 @@ func SummarizeSSE(r io.Reader) string {
 		} else if delta != "" && assembled.Len() < 8192 {
 			assembled.WriteString(delta)
 		}
+		if maxEvents > 0 && events >= maxEvents {
+			reachedCap = true
+		}
 	}
 
-	for {
+	for !reachedCap {
 		rawLine, _, err := readLineBounded(br, maxStreamLineBytes)
 		if err != nil && errors.Is(err, io.EOF) {
 			break
@@ -112,14 +125,20 @@ func SummarizeSSE(r io.Reader) string {
 			d = strings.TrimPrefix(d, " ")
 			curData = append(curData, d)
 		}
-		if err != nil {
+		if err != nil || reachedCap {
 			break
 		}
 	}
-	dispatch()
+	if !reachedCap {
+		dispatch()
+	}
 
 	var out strings.Builder
-	fmt.Fprintf(&out, "sse: %d events", events)
+	if reachedCap {
+		fmt.Fprintf(&out, "sse: %d events (stopped at --max-events)", events)
+	} else {
+		fmt.Fprintf(&out, "sse: %d events", events)
+	}
 	if len(eventTypes) > 1 || (len(eventTypes) == 1 && eventTypes["message"] == 0) {
 		keys := make([]string, 0, len(eventTypes))
 		for k := range eventTypes {
@@ -146,17 +165,21 @@ func SummarizeSSE(r io.Reader) string {
 	return out.String()
 }
 
-// SummarizeNDJSON folds newline-delimited JSON streams into a schema + first/last samples.
-func SummarizeNDJSON(r io.Reader) string {
-	br := bufio.NewReaderSize(r, 32*1024)
+// SummarizeNDJSONLimit folds up to maxEvents NDJSON lines (0 = unlimited).
+func SummarizeNDJSONLimit(r io.Reader, maxEvents int) string {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, 32*1024)
+	}
 
 	rootSchema := newSchemaNode()
 	var (
-		lines     int
-		first     string
-		lastBuf   []byte
-		errMsg    string
-		truncated int
+		lines      int
+		first      string
+		lastBuf    []byte
+		errMsg     string
+		truncated  int
+		reachedCap bool
 	)
 	for {
 		rawLine, trunc, err := readLineBounded(br, maxStreamLineBytes)
@@ -184,13 +207,21 @@ func SummarizeNDJSON(r io.Reader) string {
 					lastBuf = append(lastBuf[:0], line...)
 				}
 			}
+			if maxEvents > 0 && lines >= maxEvents {
+				reachedCap = true
+				break
+			}
 		}
 		if err != nil {
 			break
 		}
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "ndjson[%d]: %s", lines, rootSchema.format(0))
+	if reachedCap {
+		fmt.Fprintf(&out, "ndjson[%d, capped]: %s", lines, rootSchema.format(0))
+	} else {
+		fmt.Fprintf(&out, "ndjson[%d]: %s", lines, rootSchema.format(0))
+	}
 	if truncated > 0 {
 		fmt.Fprintf(&out, " (%d oversized lines skipped)", truncated)
 	}

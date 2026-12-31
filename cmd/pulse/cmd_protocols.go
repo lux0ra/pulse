@@ -689,3 +689,178 @@ func cmdDNS(args []string) int {
 	fmt.Println(res.FormatCompact())
 	return agent.ExitOK
 }
+
+func cmdCert(args []string) int {
+	args = expandEqFlags(args)
+	var (
+		host       string
+		serverName string
+		insecure   bool
+		timeout    = 8 * time.Second
+		jsonOut    bool
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--servername" || a == "--sni":
+			if i+1 >= len(args) {
+				return usageErr("missing value for " + a)
+			}
+			i++
+			serverName = args[i]
+		case a == "-k" || a == "--insecure":
+			insecure = true
+		case a == "--timeout" || a == "-m":
+			if i+1 >= len(args) {
+				return usageErr("missing value for " + a)
+			}
+			i++
+			d, err := parseDurationFlex(args[i])
+			if err != nil {
+				return usageErr("invalid " + a)
+			}
+			timeout = d
+		case a == "--json":
+			jsonOut = true
+		case strings.HasPrefix(a, "-"):
+			return usageErr("unknown flag for cert: " + a)
+		default:
+			if host != "" {
+				return usageErr("unexpected extra argument: " + a)
+			}
+			host = a
+		}
+	}
+	if host == "" {
+		return usageErr("usage: pulse cert <host[:port]> [--servername sni] [-k] [--timeout 8s] [--json]")
+	}
+	rep, err := httpclient.InspectCert(context.Background(), host, serverName, insecure, timeout)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, security.StripANSI(err.Error()))
+		return agent.ExitNetwork
+	}
+	if jsonOut {
+		b, _ := json.Marshal(rep)
+		fmt.Println(string(b))
+	} else {
+		fmt.Println(httpclient.FormatCertReport(rep))
+	}
+	if !rep.Verified && !insecure {
+		return agent.ExitNetwork
+	}
+	return agent.ExitOK
+}
+
+func cmdReplay(args []string) int {
+	ref := "@last"
+	rest := args
+	if len(args) > 0 && isCacheRefToken(args[0]) {
+		ref = args[0]
+		rest = args[1:]
+	}
+	st, err := store.Open("")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	meta, err := st.Resolve(ref)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return agent.ExitUsage
+	}
+
+	// Inspect caller overrides cleanly so overridden headers/body/URL are not duplicated or misfired.
+	normRest := expandShortFlags(expandEqFlags(rest), "XHqdjuobcFmAwDeTxUrCK")
+	overriddenHdrs := make(map[string]bool)
+	hasBodyOverride := false
+	hasURLOverride := false
+	afterDashDash := false
+	for i := 0; i < len(normRest); i++ {
+		a := normRest[i]
+		if afterDashDash {
+			hasURLOverride = true
+			continue
+		}
+		if a == "--" {
+			afterDashDash = true
+			continue
+		}
+		switch a {
+		case "-H", "--header":
+			if i+1 < len(normRest) {
+				i++
+				if k, _, ok := strings.Cut(normRest[i], ":"); ok {
+					overriddenHdrs[strings.ToLower(strings.TrimSpace(k))] = true
+				}
+			}
+		case "-A", "--user-agent":
+			overriddenHdrs["user-agent"] = true
+			if i+1 < len(normRest) {
+				i++
+			}
+		case "-e", "--referer":
+			overriddenHdrs["referer"] = true
+			if i+1 < len(normRest) {
+				i++
+			}
+		case "--oauth2-bearer":
+			overriddenHdrs["authorization"] = true
+			if i+1 < len(normRest) {
+				i++
+			}
+		case "-d", "--data", "--body", "--data-ascii", "--data-raw", "--data-binary", "--data-urlencode", "-j", "--json-body", "-F", "--form", "-T", "--upload-file":
+			hasBodyOverride = true
+			if i+1 < len(normRest) {
+				i++
+			}
+		case "--url":
+			hasURLOverride = true
+			if i+1 < len(normRest) {
+				i++
+			}
+		case "-X", "--method", "--request", "-q", "--query", "-u", "--user", "--netrc-file",
+			"-o", "--output", "-D", "--dump-header", "-w", "--write-out",
+			"-b", "--cookie", "-c", "--cookie-jar", "--cookies",
+			"--cert", "--key", "--cacert", "-x", "--proxy", "--socks5", "-U", "--proxy-user", "--noproxy", "--unix-socket",
+			"--retries", "--retry", "--retry-delay", "--max-pages", "--cursor-param", "--snapshot",
+			"--timeout", "-m", "--max-time", "--connect-timeout", "--max-redirs",
+			"--tls-max", "--dns-servers", "--dns", "--resolve", "--connect-to",
+			"-r", "--range", "-C", "--continue-at", "--max-filesize", "--limit-rate",
+			"--max-events", "--wait", "--if-modified", "--etag", "--max-tokens",
+			"--headers", "--pick", "--diff", "--env", "--var", "--profile", "-K", "--config":
+			if i+1 < len(normRest) {
+				i++
+			}
+		case "--extract", "--spa":
+			if i+1 < len(normRest) && isExtractModeToken(normRest[i+1]) {
+				i++
+			}
+		default:
+			if !strings.HasPrefix(a, "-") {
+				hasURLOverride = true
+			}
+		}
+	}
+
+	var rebuilt []string
+	for k, vals := range meta.ReqHeaders {
+		if overriddenHdrs[strings.ToLower(k)] {
+			continue
+		}
+		for _, v := range vals {
+			// Skip redacted placeholders so caller can supply fresh credentials or rely on env.
+			if strings.Contains(v, "[REDACTED") {
+				continue
+			}
+			rebuilt = append(rebuilt, "-H", k+": "+v)
+		}
+	}
+	if !hasBodyOverride && meta.ReqBody != "" && !strings.Contains(meta.ReqBody, "[REDACTED") {
+		rebuilt = append(rebuilt, "--data-raw", meta.ReqBody)
+	}
+	rebuilt = append(rebuilt, rest...)
+	if !hasURLOverride {
+		rebuilt = append(rebuilt, meta.URL)
+	}
+	return cmdRequest(meta.Method, rebuilt)
+}

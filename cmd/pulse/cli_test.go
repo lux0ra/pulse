@@ -302,3 +302,196 @@ func TestCLISubcommandHelpNoRedirectMetaAndRegexGrep(t *testing.T) {
 		t.Fatalf("XML sitemap --pick failed: code=%d out=%q", code, out)
 	}
 }
+
+func TestCLIP0P1P2SPAStreamReplayConditionalConfigAndCert(t *testing.T) {
+	t.Setenv("PULSE_CACHE_DIR", t.TempDir())
+	tmpDir := t.TempDir()
+
+	var gotReplayHdr, gotIfNoneMatch, gotFileHdr string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/spa":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `"v1-spa"`)
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "tok_999", HttpOnly: true, Path: "/"})
+			if r.Header.Get("If-None-Match") == `"v1-spa"` {
+				gotIfNoneMatch = r.Header.Get("If-None-Match")
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			gotReplayHdr = r.Header.Get("X-Replay")
+			gotFileHdr = r.Header.Get("X-From-File")
+			_, _ = w.Write([]byte("line1\nline2\nline3\n<html><body><a href=\"/about\">About</a><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"user\":\"luxora\"}}</script></body></html>"))
+		case "/sse-live":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			for i := 0; i < 50; i++ {
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"tok \"}}]}\n\n")
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	// 1. -H @headers.txt + -K config.txt + --spa
+	hdrFile := tmpDir + "/hdrs.txt"
+	_ = os.WriteFile(hdrFile, []byte("# comment\nX-From-File: ok-file\n"), 0o600)
+	cfgFile := tmpDir + "/req.cfg"
+	_ = os.WriteFile(cfgFile, []byte("url = \""+srv.URL+"/spa\"\n"), 0o600)
+
+	code, out := captureStdout(t, func() int {
+		return run([]string{"get", "-K", cfgFile, "-H", "@" + hdrFile, "--spa"})
+	})
+	if code != agent.ExitOK || gotFileHdr != "ok-file" || !strings.Contains(out, `{props={user="luxora"}}`) {
+		t.Fatalf("-K / -H @file / --spa failed: code=%d hdr=%q out=%q", code, gotFileHdr, out)
+	}
+
+	// 2. inspect --lines, --cookies, --count
+	code, out = captureStdout(t, func() int { return run([]string{"inspect", "@last", "--lines", "1:2"}) })
+	if code != agent.ExitOK || !strings.Contains(out, "L1: line1") || !strings.Contains(out, "L2: line2") {
+		t.Fatalf("inspect --lines failed: code=%d out=%q", code, out)
+	}
+	code, out = captureStdout(t, func() int { return run([]string{"inspect", "@last", "--cookies"}) })
+	if code != agent.ExitOK || !strings.Contains(out, "session | Path=/; HttpOnly") {
+		t.Fatalf("inspect --cookies failed: code=%d out=%q", code, out)
+	}
+	code, out = captureStdout(t, func() int { return run([]string{"inspect", "@last", "--grep", "line[123]", "--count"}) })
+	if code != agent.ExitOK || strings.TrimSpace(out) != "3" {
+		t.Fatalf("inspect --count failed: code=%d out=%q", code, out)
+	}
+
+	// 3. Conditional --if-modified @last -> sends If-None-Match and receives 304
+	code, out = captureStdout(t, func() int { return run([]string{"get", "--if-modified", "@last", "--no-cache", srv.URL + "/spa"}) })
+	if code != agent.ExitOK || gotIfNoneMatch != `"v1-spa"` || !strings.Contains(out, "304 ") {
+		t.Fatalf("--if-modified failed: code=%d inm=%q out=%q", code, gotIfNoneMatch, out)
+	}
+
+	// 4. pulse replay @last with header override
+	code, _ = captureStdout(t, func() int { return run([]string{"replay", "@last", "-H", "X-Replay: yes"}) })
+	if code != agent.ExitOK || gotReplayHdr != "yes" {
+		t.Fatalf("pulse replay failed: code=%d hdr=%q", code, gotReplayHdr)
+	}
+
+	// 5. Live bounded SSE stream (-N --max-events 3)
+	code, out = captureStdout(t, func() int { return run([]string{"get", "-N", "--max-events", "3", "--no-cache", srv.URL + "/sse-live"}) })
+	if code != agent.ExitOK || !strings.Contains(out, "sse: 3 events") {
+		t.Fatalf("-N --max-events failed: code=%d out=%q", code, out)
+	}
+
+	// 6. pulse cert against local TLS server
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer tlsSrv.Close()
+	code, out = captureStdout(t, func() int { return run([]string{"cert", "-k", tlsSrv.URL}) })
+	if code != agent.ExitOK || !strings.Contains(out, "cert:") || !strings.Contains(out, "[0 leaf]") {
+		t.Fatalf("pulse cert failed: code=%d out=%q", code, out)
+	}
+}
+
+func TestCLIAuditFixes(t *testing.T) {
+	t.Setenv("PULSE_CACHE_DIR", t.TempDir())
+	tmpDir := t.TempDir()
+
+	var (
+		gotBodies   []string
+		gotXCustom  []string
+		gotReferer  string
+		gotGetQuery string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/echo":
+			b, _ := io.ReadAll(r.Body)
+			gotBodies = append(gotBodies, string(b))
+			gotXCustom = append([]string(nil), r.Header.Values("X-Custom")...)
+			gotReferer = r.Header.Get("Referer")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"id":1},{"id":2},{"id":3}]}`))
+		case "/get-query":
+			gotGetQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/page":
+			w.Header().Set("Content-Type", "text/html")
+			http.SetCookie(w, &http.Cookie{Name: "tok", Value: "secret999", HttpOnly: true})
+			_, _ = w.Write([]byte(`<html><body><h1>Hello</h1><a class="lnk" href="/docs">Docs</a></body></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Normal POST captures ReqBody -> replay resends it, deduplicates overridden -H, handles -e https://..., and allows -d override
+	code, _ := captureStdout(t, func() int {
+		return run([]string{"post", "-H", "X-Custom: v1", "-d", `{"a":1}`, srv.URL + "/echo"})
+	})
+	if code != agent.ExitOK || len(gotBodies) != 1 || gotBodies[0] != `{"a":1}` {
+		t.Fatalf("initial POST failed: code=%d bodies=%v", code, gotBodies)
+	}
+	code, _ = captureStdout(t, func() int {
+		return run([]string{"replay", "@last", "-H", "X-Custom: v2", "-e", "https://ref.example/"})
+	})
+	if code != agent.ExitOK || len(gotBodies) != 2 || gotBodies[1] != `{"a":1}` || len(gotXCustom) != 1 || gotXCustom[0] != "v2" || gotReferer != "https://ref.example/" {
+		t.Fatalf("replay with header/referer override failed: code=%d bodies=%v hdr=%v ref=%q", code, gotBodies, gotXCustom, gotReferer)
+	}
+	code, _ = captureStdout(t, func() int {
+		return run([]string{"replay", "@last", "-d", `{"a":2}`})
+	})
+	if code != agent.ExitOK || len(gotBodies) != 3 || gotBodies[2] != `{"a":2}` {
+		t.Fatalf("replay with -d override failed: code=%d bodies=%v", code, gotBodies)
+	}
+
+	// 2. Exact --count on JSON array pick
+	code, out := captureStdout(t, func() int {
+		return run([]string{"inspect", "@last", "--pick", ".items", "--count"})
+	})
+	if code != agent.ExitOK || strings.TrimSpace(out) != "3" {
+		t.Fatalf("inspect --pick --count expected 3, got code=%d out=%q", code, out)
+	}
+
+	// 3. Attached -K<file> and -G -d @file
+	cfgPath := tmpDir + "/attached.cfg"
+	_ = os.WriteFile(cfgPath, []byte("url = \""+srv.URL+"/get-query\"\n"), 0o600)
+	dataPath := tmpDir + "/q.txt"
+	_ = os.WriteFile(dataPath, []byte("k=v&page=2"), 0o600)
+	code, _ = captureStdout(t, func() int {
+		return run([]string{"get", "-K" + cfgPath, "-G", "-d", "@" + dataPath, "--no-cache"})
+	})
+	if code != agent.ExitOK || gotGetQuery != "k=v&page=2" {
+		t.Fatalf("attached -K and -G -d @file failed: code=%d query=%q", code, gotGetQuery)
+	}
+
+	// 4. HTML inspect --pick --raw-body, -o, and --cookies untrusted wrapper
+	code, _ = captureStdout(t, func() int { return run([]string{"get", srv.URL + "/page"}) })
+	if code != agent.ExitOK {
+		t.Fatalf("fetch /page failed")
+	}
+	code, out = captureStdout(t, func() int {
+		return run([]string{"inspect", "@last", "--pick", "a.lnk@href", "--raw-body"})
+	})
+	if code != agent.ExitOK || strings.TrimSpace(out) != "/docs" {
+		t.Fatalf("HTML inspect --pick --raw-body failed: code=%d out=%q", code, out)
+	}
+	outFile := tmpDir + "/picked.txt"
+	code, _ = captureStdout(t, func() int {
+		return run([]string{"inspect", "@last", "--pick", "h1::text", "-o", outFile})
+	})
+	rawSaved, _ := os.ReadFile(outFile)
+	if code != agent.ExitOK || strings.TrimSpace(string(rawSaved)) != "Hello" {
+		t.Fatalf("HTML inspect --pick -o failed: code=%d saved=%q", code, string(rawSaved))
+	}
+	code, out = captureStdout(t, func() int {
+		return run([]string{"inspect", "@last", "--cookies"})
+	})
+	if code != agent.ExitOK || !strings.Contains(out, "<untrusted-body:") || !strings.Contains(out, "tok | HttpOnly") {
+		t.Fatalf("inspect --cookies untrusted wrapper failed: code=%d out=%q", code, out)
+	}
+
+	// 5. cache clear-history & reset-stats subcommands
+	code, out = captureStdout(t, func() int { return run([]string{"cache", "clear-history"}) })
+	if code != agent.ExitOK || !strings.Contains(out, "history cleared") {
+		t.Fatalf("cache clear-history failed: code=%d out=%q", code, out)
+	}
+	code, out = captureStdout(t, func() int { return run([]string{"cache", "reset-stats"}) })
+	if code != agent.ExitOK || !strings.Contains(out, "stats reset") {
+		t.Fatalf("cache reset-stats failed: code=%d out=%q", code, out)
+	}
+}

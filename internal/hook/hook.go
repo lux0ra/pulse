@@ -461,7 +461,7 @@ func isAllowedCurlInvocation(seg string) bool {
 			return true
 		case t == "-O" || t == "--remote-name" || t == "--remote-name-all" || t == "-T" || t == "--upload-file" || t == "-C" || t == "--continue-at":
 			return true
-		case t == "--http3" || t == "--http3-only" || t == "--ntlm" || t == "--negotiate" || t == "--digest" || t == "--socks4" || t == "--socks4a":
+		case t == "--http3" || t == "--http3-only" || t == "--ntlm" || t == "--negotiate" || t == "--socks4" || t == "--socks4a":
 			return true
 		case t == "-o" || t == "--output":
 			if i+1 < len(tokens) {

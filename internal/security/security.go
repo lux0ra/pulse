@@ -356,6 +356,14 @@ func (r *Redactor) RedactHeaders(h http.Header) http.Header {
 	}
 	out := make(http.Header, len(h))
 	for k, vals := range h {
+		if strings.EqualFold(k, "Set-Cookie") {
+			cp := make([]string, 0, len(vals))
+			for _, v := range vals {
+				cp = append(cp, r.redactSetCookieHeader(v))
+			}
+			out[k] = cp
+			continue
+		}
 		if IsSensitiveHeader(k) {
 			out[k] = []string{"[REDACTED]"}
 			continue
@@ -375,6 +383,35 @@ func (r *Redactor) RedactHeaders(h http.Header) http.Header {
 		out[k] = cp
 	}
 	return out
+}
+
+// redactSetCookieHeader masks the cookie value while keeping the cookie name and standard
+// non-secret cookie attributes (Path, Domain, Expires, Max-Age, HttpOnly, Secure, SameSite)
+// for auth debugging (`pulse inspect --cookies`).
+func (r *Redactor) redactSetCookieHeader(raw string) string {
+	parts := strings.Split(raw, ";")
+	if len(parts) == 0 {
+		return "[REDACTED]"
+	}
+	name, _, ok := strings.Cut(strings.TrimSpace(parts[0]), "=")
+	name = strings.TrimSpace(name)
+	if !ok || name == "" {
+		return "[REDACTED]"
+	}
+	var out []string
+	out = append(out, r.RedactString(name)+"=[REDACTED]")
+	for _, p := range parts[1:] {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		k, _, _ := strings.Cut(p, "=")
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "path", "domain", "expires", "max-age", "httponly", "secure", "samesite", "partitioned", "priority":
+			out = append(out, r.RedactString(p))
+		}
+	}
+	return strings.Join(out, "; ")
 }
 
 func (r *Redactor) redactLinkHeader(val string) string {
@@ -762,12 +799,12 @@ func LoadProjectEnv(baseDir, envName string, redactor *Redactor) map[string]stri
 	}
 	if redactor != nil {
 		for k, v := range vars {
-			if IsSensitiveKey(k) && !looksBenignEnvValue(v) {
+			if IsSensitiveKey(k) && !LooksBenignEnvValue(v) {
 				redactor.Register(k, v)
 			}
 		}
 		for _, kv := range os.Environ() {
-			if k, v, ok := strings.Cut(kv, "="); ok && IsSensitiveKey(k) && !looksBenignEnvValue(v) {
+			if k, v, ok := strings.Cut(kv, "="); ok && IsSensitiveKey(k) && !LooksBenignEnvValue(v) {
 				redactor.Register(k, v)
 			}
 		}
@@ -796,7 +833,7 @@ func LoadEnv(baseDir, envName string, redactor *Redactor) map[string]string {
 	}
 	if redactor != nil {
 		for k, v := range vars {
-			if IsSensitiveKey(k) && !looksBenignEnvValue(v) {
+			if IsSensitiveKey(k) && !LooksBenignEnvValue(v) {
 				redactor.Register(k, v)
 			}
 		}
@@ -804,7 +841,9 @@ func LoadEnv(baseDir, envName string, redactor *Redactor) map[string]string {
 	return vars
 }
 
-func looksBenignEnvValue(v string) bool {
+// LooksBenignEnvValue reports whether an env value is too short or a common non-secret literal
+// (booleans, auth schemes, hostnames, plain URLs without credentials/query) so we avoid false-positive redactions.
+func LooksBenignEnvValue(v string) bool {
 	if len(v) < 6 {
 		return true
 	}

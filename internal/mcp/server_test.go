@@ -392,3 +392,95 @@ func TestMCPMetaAndRegexGrep(t *testing.T) {
 		t.Fatalf("pulse_inspect CSS pick failed: isErr=%v txt=%s", isErr, ctxt)
 	}
 }
+
+func TestMCPAuditNewToolsAndSandbox(t *testing.T) {
+	workDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Benign env var value ("production") must not be redacted on 2nd cached MCP call!
+	t.Setenv("APP_AUTH_TOKEN", "production")
+
+	var lastUA string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastUA = r.Header.Get("User-Agent")
+		switch r.URL.Path {
+		case "/spa":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "secretval123", HttpOnly: true, Path: "/"})
+			_, _ = w.Write([]byte("lineA\nlineB\n<html><body><a href=\"/a\">A</a><a href=\"/b\">B</a><form method=\"post\" action=\"/go\"><input name=\"q\"></form><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"env\":\"production\",\"items\":[{\"id\":1},{\"id\":2},{\"id\":3}]}</script></body></html>"))
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"delta\":\"ok\"}\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer api.Close()
+
+	st, err := store.Open(filepath.Join(workDir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("1.6.0-test", st)
+
+	// 1. pulse_spec blocks local paths outside cwd
+	for _, bad := range []string{"/etc/passwd", "../outside.yaml", ".env"} {
+		specArgs, _ := json.Marshal(map[string]any{"source": bad})
+		txt, isErr := srv.dispatchTool(context.Background(), "pulse_spec", specArgs)
+		if !isErr || !strings.Contains(txt, "sandbox") {
+			t.Fatalf("expected pulse_spec sandbox error for %q, got isErr=%v txt=%s", bad, isErr, txt)
+		}
+	}
+	// Valid OpenAPI spec inside cwd succeeds
+	_ = os.WriteFile(filepath.Join(workDir, "openapi.json"), []byte(`{"openapi":"3.0.0","info":{"title":"Demo","version":"1.0"},"paths":{"/ping":{"get":{"summary":"Ping"}}}}`), 0o600)
+	okSpecArgs, _ := json.Marshal(map[string]any{"source": "openapi.json"})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_spec", okSpecArgs); isErr || !strings.Contains(txt, "/ping") {
+		t.Fatalf("expected local pulse_spec to succeed, got isErr=%v txt=%s", isErr, txt)
+	}
+
+	// 2. pulse_request with browser + extract (call twice to exercise loadEnvCached!)
+	reqArgs, _ := json.Marshal(map[string]any{"url": api.URL + "/spa", "browser": true, "extract": "next"})
+	_, _ = srv.dispatchTool(context.Background(), "pulse_request", reqArgs)
+	txt2, isErr := srv.dispatchTool(context.Background(), "pulse_request", reqArgs)
+	if isErr || !strings.Contains(lastUA, "Chrome/") || !strings.Contains(txt2, "production") || strings.Contains(txt2, "[REDACTED:APP_AUTH_TOKEN]") {
+		t.Fatalf("browser/extract/benign-env failed: isErr=%v ua=%q txt=%s", isErr, lastUA, txt2)
+	}
+
+	// 3. pulse_inspect: cookies (untrusted-wrapped), lines, invalid lines, links+count, forms, extract+pick+count
+	ckArgs, _ := json.Marshal(map[string]any{"ref": "@last", "cookies": true})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", ckArgs); isErr || !strings.Contains(txt, "<untrusted-body:") || !strings.Contains(txt, "sid | Path=/; HttpOnly") {
+		t.Fatalf("pulse_inspect cookies failed: isErr=%v txt=%s", isErr, txt)
+	}
+	lnArgs, _ := json.Marshal(map[string]any{"ref": "@last", "lines": "1:2"})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", lnArgs); isErr || !strings.Contains(txt, "L1: lineA") {
+		t.Fatalf("pulse_inspect lines failed: isErr=%v txt=%s", isErr, txt)
+	}
+	badLnArgs, _ := json.Marshal(map[string]any{"ref": "@last", "lines": "abc"})
+	if _, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", badLnArgs); !isErr {
+		t.Fatalf("expected invalid lines error")
+	}
+	cntArgs, _ := json.Marshal(map[string]any{"ref": "@last", "extract": "next", "pick": ".items", "count": true})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", cntArgs); isErr || strings.TrimSpace(txt) != "3" {
+		t.Fatalf("expected exact count=3 for extracted JSON array, got isErr=%v txt=%q", isErr, txt)
+	}
+	linkCntArgs, _ := json.Marshal(map[string]any{"ref": "@last", "links": true, "count": true})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", linkCntArgs); isErr || strings.TrimSpace(txt) != "2" {
+		t.Fatalf("expected exact count=2 for HTML links, got isErr=%v txt=%q", isErr, txt)
+	}
+	formsArgs, _ := json.Marshal(map[string]any{"ref": "@last", "forms": true})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_inspect", formsArgs); isErr || !strings.Contains(txt, "POST") {
+		t.Fatalf("pulse_inspect forms failed: isErr=%v txt=%s", isErr, txt)
+	}
+
+	// 4. pulse_request live <512B SSE with max_events=1
+	sseArgs, _ := json.Marshal(map[string]any{"url": api.URL + "/sse", "max_events": 1})
+	if txt, isErr := srv.dispatchTool(context.Background(), "pulse_request", sseArgs); isErr || !strings.Contains(txt, "sse: 1 events") {
+		t.Fatalf("pulse_request max_events failed: isErr=%v txt=%s", isErr, txt)
+	}
+}

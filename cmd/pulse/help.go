@@ -49,8 +49,14 @@ OUTPUT & SHRINKING:
       --schema                  JSON schema only
       --dom                     Compact HTML DOM skeleton + <head> SEO/OG summary
       --meta                    Compact HTML <head> SEO/OG/canonical/robots/hreflang summary
+      --spa / --extract [mode]  Extract SPA hydration JSON (auto|next|nuxt|ld+json|state|json)
+      --links [--internal|--external]  Compact deduplicated links table from HTML
+      --forms                   Compact form actions, methods, and hidden/CSRF fields
+      --browser / --profile chrome  Send realistic browser headers for scraping
       --diff [@last|ref]        Semantic diff against cached response
+      --if-modified / --etag [@last]  Conditional If-None-Match / If-Modified-Since request
       --headers <signal|all|none>  Response header detail (default: signal)
+  -N, --stream [--max-events N] [--wait 5s]  Bounded live SSE/NDJSON stream capture
   -I, --head / -i, --include    HEAD + all headers / include all headers
       --raw / --raw-body        Raw truncated preview / exact raw stdout without wrappers
       --status-only             Print only numeric HTTP status code (e.g. 200)
@@ -118,6 +124,11 @@ FLAGS:
       --schema                  JSON schema only
       --dom                     Compact HTML DOM skeleton + <head> SEO/OG summary
       --meta                    Compact HTML <head> SEO/OG/canonical/robots/hreflang summary
+      --spa / --extract [mode]  Extract SPA JSON offline (auto|next|nuxt|ld+json|state|json) + --pick
+      --links [--internal|--external] / --forms  Extract links or forms offline
+      --lines <start:end> / --head-lines N / --tail-lines N  Slice cached body lines (0 ms)
+      --count                   Return only match count for --grep or --pick (~5 tokens)
+      --cookies                 Inspect parsed Set-Cookie attributes from cached headers
       --headers <signal|all|none>  Response header detail
   -v, --trace                   Show cached proto/IP/TLS/redirect diagnostics
       --raw / --raw-body        Raw truncated preview / exact raw stdout without wrappers
@@ -242,6 +253,28 @@ FLAGS:
       --server, --dns-server <ip[:port]>  Custom DNS resolver (or @1.1.1.1)
       --timeout <dur>                     Lookup timeout (default: 5s)
       --json                              Structured JSON output`)
+		return true
+
+	case "cert", "tls":
+		fmt.Println(`Usage: pulse cert <host[:port]> [flags]
+
+Compact TLS handshake & certificate chain inspection (leaf/intermediate/root, SANs, expiry, ALPN, cipher).
+
+FLAGS:
+      --servername, --sni <host>  Override TLS SNI hostname
+  -k, --insecure                  Do not fail exit code on expired/self-signed cert
+      --timeout, -m <dur>         Handshake timeout (default: 8s)
+      --json                      Structured JSON output`)
+		return true
+
+	case "replay":
+		fmt.Println(`Usage: pulse replay [@last|ref] [override flags...]
+
+Replay a cached request (reusing its method, URL, non-redacted headers and body) with optional overrides.
+
+EXAMPLES:
+  pulse replay @last -v
+  pulse replay r_abc123 -H "X-Debug: 1" --diff @last`)
 		return true
 
 	case "batch":

@@ -40,13 +40,20 @@ type Timings struct {
 
 // TraceInfo holds compact wire-level diagnostics (for -v / --trace, equivalent to curl -v).
 type TraceInfo struct {
-	Proto      string   `json:"proto,omitempty"`
-	RemoteAddr string   `json:"remote_addr,omitempty"`
-	TLSVersion string   `json:"tls_version,omitempty"`
-	TLSSubject string   `json:"tls_subject,omitempty"`
-	TLSIssuer  string   `json:"tls_issuer,omitempty"`
-	TLSExpires string   `json:"tls_expires,omitempty"`
-	Redirects  []string `json:"redirects,omitempty"`
+	Proto           string      `json:"proto,omitempty"`
+	RemoteAddr      string      `json:"remote_addr,omitempty"`
+	TLSVersion      string      `json:"tls_version,omitempty"`
+	TLSALPN         string      `json:"tls_alpn,omitempty"`
+	TLSCipher       string      `json:"tls_cipher,omitempty"`
+	TLSSubject      string      `json:"tls_subject,omitempty"`
+	TLSSANs         []string    `json:"tls_sans,omitempty"`
+	TLSIssuer       string      `json:"tls_issuer,omitempty"`
+	TLSExpires      string      `json:"tls_expires,omitempty"`
+	TLSDaysLeft     *int        `json:"tls_days_left,omitempty"`
+	ReqHost         string      `json:"req_host,omitempty"`
+	ReqHeaders      http.Header `json:"req_headers,omitempty"`
+	Redirects       []string    `json:"redirects,omitempty"`
+	RedirectDetails []string    `json:"redirect_details,omitempty"`
 }
 
 // EntryMeta stores safe, redacted metadata for a cached HTTP response.

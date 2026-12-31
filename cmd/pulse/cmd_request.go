@@ -28,9 +28,36 @@ import (
 	"github.com/lux0ra/pulse/internal/store"
 )
 
+type reqDataPart struct {
+	value string
+	mode  string // "normal", "raw", "binary"
+}
+
+func isHeaderFileArg(p string) bool {
+	if p == "" {
+		return false
+	}
+	if !strings.Contains(p, ":") {
+		return true
+	}
+	// Windows drive-letter path like C:\headers.txt or D:/headers.txt
+	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		return true
+	}
+	return false
+}
+
 func cmdRequest(defaultMethod string, args []string) int {
-	// Value-taking short flags in cmdRequest (for combined short flag expansion like `-sSLf`, `-XPOST`).
-	args = expandShortFlags(expandEqFlags(args), "XHqdjuobcFmAwDeTxUrC")
+	const reqShortValFlags = "XHqdjuobcFmAwDeTxUrCK"
+	// Expand short/eq flags before -K / --config so `-Kfile` and `-sK file` work,
+	// then re-expand after loading config entries so flags inside config files are also normalized.
+	args = expandShortFlags(expandEqFlags(args), reqShortValFlags)
+	var cfgErr error
+	args, cfgErr = expandConfigFlags(args)
+	if cfgErr != nil {
+		return usageErr(cfgErr.Error())
+	}
+	args = expandShortFlags(expandEqFlags(args), reqShortValFlags)
 	var (
 		method          = defaultMethod
 		rawURL          string
@@ -38,13 +65,13 @@ func cmdRequest(defaultMethod string, args []string) int {
 		removeHeaders   []string
 		query           = make(url.Values)
 		formFields      []httpclient.FormField
-		dataParts       []string
-		dataRawMode     bool
-		dataBinaryMode  bool
+		dataParts       []reqDataPart
 		urlEncodedParts []string
 		forceGet        bool
 		uploadFile      string
 		basicAuth       string
+		digestAuth      bool
+		browserProfile  bool
 		useNetrc        bool
 		netrcFile       string
 		outputFile      string
@@ -72,13 +99,19 @@ func cmdRequest(defaultMethod string, args []string) int {
 		snapshotKey     string
 		updateSnapshot  bool
 		timeout         = httpclient.DefaultTimeout
+		timeoutSet      bool
 		connectTimeout  time.Duration
 		follow          = true
+		locationTrusted = false
+		post301         = false
+		post302         = false
+		post303         = false
 		maxRedirs       = 0
 		insecure        = false
 		minTLS          uint16
 		maxTLS          uint16
 		forceHTTP1      = false
+		h2Prior         = false
 		ipVersion       = 0
 		dnsServer       = ""
 		resolveMap      = make(map[string]string)
@@ -86,11 +119,21 @@ func cmdRequest(defaultMethod string, args []string) int {
 		rangeSpec       = ""
 		resumeAt        int64
 		resumeAuto      bool
+		maxFileSize     int64
+		limitRate       int64
+		streamMode      bool
+		maxEvents       int
+		streamWait      time.Duration
+		condRef         string
 		maxTokens       = 400
 		headerMode      = shrink.HeadersSignal
 		schemaOnly      = false
 		domMode         = false
 		metaMode        = false
+		extractMode     = ""
+		linksMode       = false
+		linksFilter     = ""
+		formsMode       = false
 		pickExpr        = ""
 		diffRef         = ""
 		rawOut          = false
@@ -138,6 +181,29 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
+			if strings.HasPrefix(v, "@") && isHeaderFileArg(v[1:]) {
+				hBytes, rErr := readBoundedFile(v[1:], 1024*1024)
+				if rErr != nil {
+					return usageErr("read headers file " + v[1:] + ": " + rErr.Error())
+				}
+				for _, line := range strings.Split(string(hBytes), "\n") {
+					line = strings.TrimSpace(line)
+					if line == "" || strings.HasPrefix(line, "#") {
+						continue
+					}
+					if k, val, ok := strings.Cut(line, ":"); ok {
+						ck := strings.TrimSpace(k)
+						cv := strings.TrimSpace(val)
+						if cv == "" {
+							headers.Del(ck)
+							removeHeaders = append(removeHeaders, ck)
+						} else {
+							headers.Add(ck, cv)
+						}
+					}
+				}
+				continue
+			}
 			if k, val, ok := strings.Cut(v, ":"); ok {
 				ck := strings.TrimSpace(k)
 				cv := strings.TrimSpace(val)
@@ -153,6 +219,33 @@ func cmdRequest(defaultMethod string, args []string) int {
 				headers.Add(ck, "")
 			} else {
 				return usageErr("invalid header (want 'Key: Value'): " + v)
+			}
+		case a == "--url":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --url")
+			}
+			rawURL = v
+		case a == "--oauth2-bearer":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --oauth2-bearer")
+			}
+			headers.Set("Authorization", "Bearer "+v)
+		case a == "--digest":
+			digestAuth = true
+		case a == "--browser":
+			browserProfile = true
+		case a == "--profile":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --profile")
+			}
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "chrome", "browser":
+				browserProfile = true
+			default:
+				return usageErr("unknown --profile (use: chrome): " + v)
 			}
 		case a == "-A" || a == "--user-agent":
 			v, ok := nextVal()
@@ -182,7 +275,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			dataParts = append(dataParts, v)
+			dataParts = append(dataParts, reqDataPart{value: v, mode: "normal"})
 			if method == "" {
 				method = http.MethodPost
 			}
@@ -191,8 +284,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for --data-raw")
 			}
-			dataRawMode = true
-			dataParts = append(dataParts, v)
+			dataParts = append(dataParts, reqDataPart{value: v, mode: "raw"})
 			if method == "" {
 				method = http.MethodPost
 			}
@@ -201,8 +293,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for --data-binary")
 			}
-			dataBinaryMode = true
-			dataParts = append(dataParts, v)
+			dataParts = append(dataParts, reqDataPart{value: v, mode: "binary"})
 			if method == "" {
 				method = http.MethodPost
 			}
@@ -222,7 +313,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			if !ok {
 				return usageErr("missing value for " + a)
 			}
-			dataParts = append(dataParts, v)
+			dataParts = append(dataParts, reqDataPart{value: v, mode: "normal"})
 			if headers.Get("Content-Type") == "" {
 				headers.Set("Content-Type", "application/json")
 			}
@@ -456,6 +547,15 @@ func cmdRequest(defaultMethod string, args []string) int {
 			follow = true
 		case a == "--no-follow" || a == "--no-redirect" || a == "--no-redirects":
 			follow = false
+		case a == "--location-trusted":
+			follow = true
+			locationTrusted = true
+		case a == "--post301":
+			post301 = true
+		case a == "--post302":
+			post302 = true
+		case a == "--post303":
+			post303 = true
 		case a == "-k" || a == "--insecure":
 			insecure = true
 		case a == "--tlsv1.2":
@@ -485,6 +585,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 				return usageErr("invalid " + a + ": " + err.Error())
 			}
 			timeout = d
+			timeoutSet = true
 		case a == "--connect-timeout":
 			v, ok := nextVal()
 			if !ok {
@@ -495,6 +596,59 @@ func cmdRequest(defaultMethod string, args []string) int {
 				return usageErr("invalid --connect-timeout: " + err.Error())
 			}
 			connectTimeout = d
+		case a == "--max-filesize":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --max-filesize")
+			}
+			sz, err := parseByteSize(v)
+			if err != nil || sz <= 0 {
+				return usageErr("invalid --max-filesize: " + v)
+			}
+			maxFileSize = sz
+		case a == "--limit-rate":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --limit-rate")
+			}
+			sz, err := parseByteSize(v)
+			if err != nil || sz <= 0 {
+				return usageErr("invalid --limit-rate: " + v)
+			}
+			limitRate = sz
+		case a == "-N" || a == "--no-buffer" || a == "--stream":
+			streamMode = true
+			if maxEvents == 0 {
+				maxEvents = 20
+			}
+		case a == "--max-events":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --max-events")
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return usageErr("invalid --max-events: " + v)
+			}
+			streamMode = true
+			maxEvents = n
+		case a == "--wait":
+			v, ok := nextVal()
+			if !ok {
+				return usageErr("missing value for --wait")
+			}
+			d, err := parseDurationFlex(v)
+			if err != nil {
+				return usageErr("invalid --wait: " + err.Error())
+			}
+			streamWait = d
+		case a == "--if-modified" || a == "--etag":
+			if i+1 < len(args) && isCacheRefToken(args[i+1]) {
+				i++
+				condRef = args[i]
+			} else {
+				condRef = "@last"
+			}
 		case a == "--max-tokens":
 			v, ok := nextVal()
 			if !ok {
@@ -521,6 +675,25 @@ func cmdRequest(defaultMethod string, args []string) int {
 			domMode = true
 		case a == "--meta":
 			metaMode = true
+		case a == "--spa":
+			extractMode = "auto"
+		case a == "--extract":
+			if i+1 < len(args) && isExtractModeToken(args[i+1]) {
+				i++
+				extractMode = args[i]
+			} else {
+				extractMode = "auto"
+			}
+		case a == "--links":
+			linksMode = true
+		case a == "--internal":
+			linksMode = true
+			linksFilter = "internal"
+		case a == "--external":
+			linksMode = true
+			linksFilter = "external"
+		case a == "--forms":
+			formsMode = true
 		case a == "--pick":
 			v, ok := nextVal()
 			if !ok {
@@ -549,6 +722,10 @@ func cmdRequest(defaultMethod string, args []string) int {
 			ipVersion = 6
 		case a == "--http1.1" || a == "--http1":
 			forceHTTP1 = true
+		case a == "--http2":
+			// HTTP/2 is enabled by default via ALPN.
+		case a == "--http2-prior-knowledge":
+			h2Prior = true
 		case a == "--max-redirs":
 			v, ok := nextVal()
 			if !ok {
@@ -593,7 +770,7 @@ func cmdRequest(defaultMethod string, args []string) int {
 			traceOut = true
 		case a == "--json":
 			jsonOut = true
-		case a == "--fail" || a == "-f":
+		case a == "--fail" || a == "-f" || a == "--fail-with-body":
 			failHTTP = true
 		case a == "--no-cache":
 			noCache = true
@@ -710,8 +887,8 @@ func cmdRequest(defaultMethod string, args []string) int {
 			bodyReader = f
 		}
 	} else if len(dataParts) > 0 || len(urlEncodedParts) > 0 {
-		// Handle single streaming `@file` or `@-` cleanly in O(1) RAM (without corrupting templates with os.Environ()!).
-		if len(dataParts) == 1 && len(urlEncodedParts) == 0 && !dataRawMode && (dataParts[0] == "@-" || dataParts[0] == "-") {
+		// Handle single streaming `@file` or `@-` cleanly in O(1) RAM when not converting to query via -G.
+		if !forceGet && len(dataParts) == 1 && len(urlEncodedParts) == 0 && dataParts[0].mode != "raw" && (dataParts[0].value == "@-" || (dataParts[0].mode == "normal" && dataParts[0].value == "-")) {
 			const maxStdinBody = 32 * 1024 * 1024
 			b, err := io.ReadAll(io.LimitReader(os.Stdin, maxStdinBody+1))
 			if err != nil {
@@ -724,11 +901,11 @@ func cmdRequest(defaultMethod string, args []string) int {
 			}
 			bodyReader = bytes.NewReader(b)
 			trim := bytes.TrimSpace(b)
-			if headers.Get("Content-Type") == "" && (bytes.HasPrefix(trim, []byte("{")) || bytes.HasPrefix(trim, []byte("["))) {
+			if dataParts[0].mode != "binary" && headers.Get("Content-Type") == "" && (bytes.HasPrefix(trim, []byte("{")) || bytes.HasPrefix(trim, []byte("["))) {
 				headers.Set("Content-Type", "application/json")
 			}
-		} else if len(dataParts) == 1 && len(urlEncodedParts) == 0 && !dataRawMode && strings.HasPrefix(dataParts[0], "@") {
-			filePath := dataParts[0][1:]
+		} else if !forceGet && len(dataParts) == 1 && len(urlEncodedParts) == 0 && dataParts[0].mode != "raw" && strings.HasPrefix(dataParts[0].value, "@") && len(dataParts[0].value) > 1 {
+			filePath := dataParts[0].value[1:]
 			f, err := os.Open(filePath)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "read body file:", err)
@@ -743,26 +920,38 @@ func cmdRequest(defaultMethod string, args []string) int {
 			} else {
 				bodyReader = f
 			}
-			if !dataBinaryMode && headers.Get("Content-Type") == "" {
+			if dataParts[0].mode != "binary" && headers.Get("Content-Type") == "" {
 				trim := bytes.TrimSpace(sniff[:n])
 				if bytes.HasPrefix(trim, []byte("{")) || bytes.HasPrefix(trim, []byte("[")) {
 					headers.Set("Content-Type", "application/json")
 				}
 			}
 		} else {
+			const maxPartBytes = 32 * 1024 * 1024
 			var combined []string
 			for _, part := range dataParts {
-				if !dataRawMode && !dataBinaryMode && strings.HasPrefix(part, "@") && len(part) > 1 {
-					b, err := os.ReadFile(part[1:])
+				if part.mode != "raw" && (part.value == "@-" || (part.mode == "normal" && part.value == "-")) {
+					b, err := io.ReadAll(io.LimitReader(os.Stdin, maxPartBytes+1))
+					if err != nil {
+						fmt.Fprintln(os.Stderr, "read stdin:", err)
+						return agent.ExitUsage
+					}
+					if len(b) > maxPartBytes {
+						fmt.Fprintln(os.Stderr, "stdin body exceeds 32MB limit")
+						return agent.ExitUsage
+					}
+					combined = append(combined, string(b))
+				} else if part.mode != "raw" && strings.HasPrefix(part.value, "@") && len(part.value) > 1 {
+					b, err := readBoundedFile(part.value[1:], maxPartBytes)
 					if err != nil {
 						fmt.Fprintln(os.Stderr, "read body file:", err)
 						return agent.ExitUsage
 					}
 					combined = append(combined, string(b))
-				} else if dataRawMode || dataBinaryMode {
-					combined = append(combined, part)
+				} else if part.mode == "raw" || part.mode == "binary" {
+					combined = append(combined, part.value)
 				} else {
-					combined = append(combined, collection.Interpolate(part, vars))
+					combined = append(combined, collection.Interpolate(part.value, vars))
 				}
 			}
 			for _, uep := range urlEncodedParts {
@@ -802,43 +991,82 @@ func cmdRequest(defaultMethod string, args []string) int {
 		}
 	}
 
+	// Conditional request (--if-modified / --etag): pull ETag / Last-Modified from cached ref.
+	if condRef != "" {
+		readSt := st
+		if readSt == nil {
+			if opened, err := store.Open(""); err == nil {
+				readSt = opened
+			}
+		}
+		if readSt == nil {
+			return usageErr("--if-modified/--etag requires cache")
+		}
+		cm, err := readSt.Resolve(condRef)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "conditional ref error:", err)
+			return agent.ExitUsage
+		}
+		if etag := cm.Headers.Get("ETag"); etag != "" && headers.Get("If-None-Match") == "" {
+			headers.Set("If-None-Match", etag)
+		}
+		if lm := cm.Headers.Get("Last-Modified"); lm != "" && headers.Get("If-Modified-Since") == "" {
+			headers.Set("If-Modified-Since", lm)
+		}
+	}
+	if streamMode && streamWait > 0 {
+		timeout = streamWait
+	} else if streamMode && !timeoutSet {
+		timeout = 8 * time.Second
+	}
+
 	reqObj := httpclient.Request{
-		Method:          method,
-		URL:             rawURL,
-		Query:           query,
-		Headers:         headers,
-		RemoveHeaders:   removeHeaders,
-		Body:            bodyReader,
-		FormFields:      formFields,
-		BasicAuth:       basicAuth,
-		Timeout:         timeout,
-		ConnectTimeout:  connectTimeout,
-		FollowRedirects: follow,
-		MaxRedirects:    maxRedirs,
-		Insecure:        insecure,
-		MinTLSVersion:   minTLS,
-		MaxTLSVersion:   maxTLS,
-		ForceHTTP1:      forceHTTP1,
-		IPVersion:       ipVersion,
-		DNSServer:       dnsServer,
-		Resolve:         resolveMap,
-		ConnectTo:       connectToMap,
-		CertFile:        certFile,
-		KeyFile:         keyFile,
-		CACertFile:      caCertFile,
-		ProxyURL:        proxyURL,
-		ProxyUser:       proxyUser,
-		NoProxy:         noProxy,
-		UnixSocket:      unixSocket,
-		CookieIn:        cookieIn,
-		CookieOut:       cookieOut,
-		Retries:         retries,
-		RetryDelay:      retryDelay,
-		OutputFile:      outputFile,
-		Range:           rangeSpec,
-		ResumeAt:        resumeAt,
-		ResumeAuto:      resumeAuto,
-		CursorParam:     cursorParam,
+		Method:              method,
+		URL:                 rawURL,
+		Query:               query,
+		Headers:             headers,
+		RemoveHeaders:       removeHeaders,
+		Body:                bodyReader,
+		FormFields:          formFields,
+		BasicAuth:           basicAuth,
+		DigestAuth:          digestAuth,
+		BrowserProfile:      browserProfile,
+		Timeout:             timeout,
+		ConnectTimeout:      connectTimeout,
+		FollowRedirects:     follow,
+		LocationTrusted:     locationTrusted,
+		Post301:             post301,
+		Post302:             post302,
+		Post303:             post303,
+		MaxRedirects:        maxRedirs,
+		Insecure:            insecure,
+		MinTLSVersion:       minTLS,
+		MaxTLSVersion:       maxTLS,
+		ForceHTTP1:          forceHTTP1,
+		HTTP2PriorKnowledge: h2Prior,
+		IPVersion:           ipVersion,
+		DNSServer:           dnsServer,
+		Resolve:             resolveMap,
+		ConnectTo:           connectToMap,
+		CertFile:            certFile,
+		KeyFile:             keyFile,
+		CACertFile:          caCertFile,
+		ProxyURL:            proxyURL,
+		ProxyUser:           proxyUser,
+		NoProxy:             noProxy,
+		UnixSocket:          unixSocket,
+		CookieIn:            cookieIn,
+		CookieOut:           cookieOut,
+		Retries:             retries,
+		RetryDelay:          retryDelay,
+		OutputFile:          outputFile,
+		Range:               rangeSpec,
+		ResumeAt:            resumeAt,
+		ResumeAuto:          resumeAuto,
+		CursorParam:         cursorParam,
+		MaxFileSize:         maxFileSize,
+		LimitRateBytes:      limitRate,
+		StopAfterConsumer:   streamMode,
 	}
 
 	client := httpclient.NewClient()
@@ -905,13 +1133,18 @@ func cmdRequest(defaultMethod string, args []string) int {
 			return rw.Close()
 		}
 		a, aErr := shrink.Analyze(meta, body, shrink.Options{
-			MaxTokens:  maxTokens,
-			HeaderMode: headerMode,
-			SchemaOnly: schemaOnly,
-			DOM:        domMode,
-			Meta:       metaMode,
-			Pick:       pickExpr,
-			Raw:        rawOut,
+			MaxTokens:   maxTokens,
+			HeaderMode:  headerMode,
+			SchemaOnly:  schemaOnly,
+			DOM:         domMode,
+			Meta:        metaMode,
+			Extract:     extractMode,
+			Links:       linksMode,
+			LinksFilter: linksFilter,
+			Forms:       formsMode,
+			MaxEvents:   maxEvents,
+			Pick:        pickExpr,
+			Raw:         rawOut,
 		})
 		analysis = a
 		return aErr

@@ -29,6 +29,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/lux0ra/pulse/internal/security"
 	"github.com/lux0ra/pulse/internal/store"
 )
@@ -81,14 +84,21 @@ type Request struct {
 	BodyBytes              []byte // reusable body for --retry
 	FormFields             []FormField
 	BasicAuth              string // "user:pass" or "user"
+	DigestAuth             bool   // --digest (RFC 7616 challenge-response)
+	BrowserProfile         bool   // --browser (Chrome-like headers for scraping)
 	Timeout                time.Duration
 	ConnectTimeout         time.Duration
 	FollowRedirects        bool
-	MaxRedirects           int // 0 -> default 10 when FollowRedirects is true
+	LocationTrusted        bool // --location-trusted (keep Authorization on cross-origin redirect)
+	Post301                bool // --post301 (keep POST on 301 redirect)
+	Post302                bool // --post302 (keep POST on 302 redirect)
+	Post303                bool // --post303 (keep POST on 303 redirect)
+	MaxRedirects           int  // 0 -> default 10 when FollowRedirects is true
 	Insecure               bool
 	MinTLSVersion          uint16
 	MaxTLSVersion          uint16
 	ForceHTTP1             bool
+	HTTP2PriorKnowledge    bool              // --http2-prior-knowledge (cleartext h2c via stdlib http.Protocols)
 	IPVersion              int               // 0=auto, 4=IPv4 only, 6=IPv6 only
 	DNSServer              string            // custom DNS server (e.g. 1.1.1.1 or 8.8.8.8:53)
 	Resolve                map[string]string // host:port -> ip:port overrides (--resolve)
@@ -115,6 +125,9 @@ type Request struct {
 	CursorParam            string    // override cursor query parameter for pagination
 	PreserveAcceptEncoding bool      // do not sanitize explicit Accept-Encoding header
 	MaxBodyBytes           int64
+	MaxFileSize            int64     // --max-filesize (abort if Content-Length or read bytes exceed limit)
+	LimitRateBytes         int64     // --limit-rate (bytes/sec throttle)
+	StopAfterConsumer      bool      // stop reading immediately when consumer returns (for infinite SSE/NDJSON streams)
 	// OnRawHeaders, if set, receives unredacted response headers (e.g. for collection secret extract).
 	OnRawHeaders func(http.Header)
 }
@@ -219,13 +232,24 @@ func (c *Client) Do(
 		}
 	}
 
-	// Build streaming multipart body if FormFields are set (O(1) RAM via io.Pipe unless retrying).
-	var formContentType string
+	// Buffer body up to 4MB when retries, DigestAuth, or --post301/302/303 need replayable body.
+	needReplayBody := req.Retries > 0 || req.DigestAuth || req.Post301 || req.Post302 || req.Post303
+
+	// Build streaming multipart body if FormFields are set (O(1) RAM via io.Pipe unless replayable).
+	var (
+		formContentType string
+		mpPipeCloser    io.Closer
+	)
+	defer func() {
+		if mpPipeCloser != nil {
+			_ = mpPipeCloser.Close()
+		}
+	}()
 	if len(req.FormFields) > 0 {
 		if err := validateFormFields(req.FormFields); err != nil {
 			return nil, &RequestError{Code: ErrInvalidURL, Err: err}
 		}
-		if req.Retries > 0 {
+		if needReplayBody {
 			mpBytes, ct, mpErr := buildMultipartBuffered(req.FormFields, maxRetryBodyBytes)
 			if mpErr != nil {
 				return nil, &RequestError{Code: ErrInvalidURL, Err: mpErr}
@@ -234,6 +258,7 @@ func (c *Client) Do(
 			formContentType = ct
 		} else {
 			mpReader, ct := streamMultipart(req.FormFields)
+			mpPipeCloser = mpReader
 			req.Body = mpReader
 			formContentType = ct
 		}
@@ -242,15 +267,13 @@ func (c *Client) Do(
 		}
 	}
 
-	// If retries are requested and we only have an io.Reader, buffer up to 4MB (erroring if larger)
-	// so retries never silently send a truncated or empty body.
-	if req.Retries > 0 && req.Body != nil && len(req.BodyBytes) == 0 {
+	if needReplayBody && req.Body != nil && len(req.BodyBytes) == 0 {
 		buf, rErr := io.ReadAll(io.LimitReader(req.Body, maxRetryBodyBytes+1))
 		if rErr != nil {
-			return nil, &RequestError{Code: ErrTransport, Err: fmt.Errorf("read request body for retry: %w", rErr)}
+			return nil, &RequestError{Code: ErrTransport, Err: fmt.Errorf("read request body: %w", rErr)}
 		}
 		if len(buf) > maxRetryBodyBytes {
-			return nil, &RequestError{Code: ErrInvalidURL, Err: fmt.Errorf("request body exceeds 4MB retry buffer limit; disable --retry for huge uploads")}
+			return nil, &RequestError{Code: ErrInvalidURL, Err: fmt.Errorf("request body exceeds 4MB replay buffer limit")}
 		}
 		req.BodyBytes = buf
 	}
@@ -307,8 +330,9 @@ func (c *Client) Do(
 	}
 
 	var (
-		redirMu   sync.Mutex
-		redirects []string
+		redirMu      sync.Mutex
+		redirects    []string
+		redirDetails []string
 	)
 	if !req.FollowRedirects {
 		hc.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -326,9 +350,51 @@ func (c *Client) Do(
 			orig := via[0]
 			prev := via[len(via)-1]
 
-			// Strip ALL sensitive credentials on cross-origin redirect or HTTPS->HTTP downgrade.
-			if !sameOrigin(orig.URL, r.URL) || (strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(r.URL.Scheme, "https")) {
+			// Always strip credentials on HTTPS->HTTP downgrade; strip on cross-origin unless --location-trusted.
+			isDowngrade := strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(r.URL.Scheme, "https")
+			if isDowngrade || (!req.LocationTrusted && !sameOrigin(orig.URL, r.URL)) {
 				stripSensitiveHeaders(r.Header)
+			}
+
+			// Preserve POST method & body on 301/302/303 when --post301/--post302/--post303 is set.
+			code := 0
+			var hopNotes []string
+			if r.Response != nil {
+				code = r.Response.StatusCode
+				if prev.Method == http.MethodPost && ((code == 301 && req.Post301) || (code == 302 && req.Post302) || (code == 303 && req.Post303)) {
+					r.Method = http.MethodPost
+					if len(req.BodyBytes) > 0 {
+						r.Body = io.NopCloser(bytes.NewReader(req.BodyBytes))
+						r.ContentLength = int64(len(req.BodyBytes))
+						if ct := prev.Header.Get("Content-Type"); ct != "" {
+							r.Header.Set("Content-Type", ct)
+						}
+					}
+				}
+				for _, hk := range []string{"Set-Cookie", "Cache-Control", "Server", "CF-Cache-Status", "Via"} {
+					if vals := r.Response.Header.Values(hk); len(vals) > 0 {
+						if strings.EqualFold(hk, "Set-Cookie") {
+							var names []string
+							for _, sc := range vals {
+								if n, _, ok := strings.Cut(sc, "="); ok {
+									names = append(names, strings.TrimSpace(n))
+								}
+							}
+							if len(names) > 0 {
+								hopNotes = append(hopNotes, "set-cookie="+strings.Join(names, ","))
+							}
+						} else {
+							v := vals[0]
+							if redactor != nil {
+								v = redactor.RedactString(v)
+							}
+							if len(v) > 48 {
+								v = v[:45] + "..."
+							}
+							hopNotes = append(hopNotes, strings.ToLower(hk)+"="+v)
+						}
+					}
+				}
 			}
 
 			// Capture any Set-Cookie headers from redirect hops for cookie jar persistence.
@@ -336,12 +402,14 @@ func (c *Client) Do(
 				cookieTracker.record(prev.URL, r.Response.Cookies())
 			}
 
-			code := 0
-			if r.Response != nil {
-				code = r.Response.StatusCode
+			hopLine := fmt.Sprintf("%d %s -> %s", code, redactor.RedactURL(prev.URL.String()), redactor.RedactURL(r.URL.String()))
+			detailLine := hopLine
+			if len(hopNotes) > 0 {
+				detailLine += " [" + strings.Join(hopNotes, " ") + "]"
 			}
 			redirMu.Lock()
-			redirects = append(redirects, fmt.Sprintf("%d %s -> %s", code, redactor.RedactURL(prev.URL.String()), redactor.RedactURL(r.URL.String())))
+			redirects = append(redirects, hopLine)
+			redirDetails = append(redirDetails, detailLine)
 			redirMu.Unlock()
 			return nil
 		}
@@ -364,11 +432,12 @@ func (c *Client) Do(
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		redirMu.Lock()
 		redirects = redirects[:0]
+		redirDetails = redirDetails[:0]
 		redirMu.Unlock()
 
 		canRetry := attempt < maxAttempts
 		res, retryAfter, retryable, respCookies, respFinalURL, err := c.doOnce(
-			ctx, hc, method, finalURL, formContentType, inlineCookie, timeout, req, canRetry, st, redactor, &redirMu, &redirects, consumer,
+			ctx, hc, method, finalURL, formContentType, inlineCookie, timeout, req, canRetry, st, redactor, &redirMu, &redirects, &redirDetails, consumer,
 		)
 		if err == nil {
 			res.Attempts = attempt
@@ -419,6 +488,7 @@ func (c *Client) doOnce(
 	redactor *security.Redactor,
 	redirMu *sync.Mutex,
 	redirects *[]string,
+	redirDetails *[]string,
 	consumer func(meta store.EntryMeta, body io.Reader) error,
 ) (*Result, time.Duration, bool, []*http.Cookie, *url.URL, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
@@ -489,11 +559,18 @@ func (c *Client) doOnce(
 		},
 	}
 
-	var bodyReader io.Reader
+	var (
+		bodyReader io.Reader
+		reqCap     *boundedCaptureBuffer
+	)
 	if len(req.BodyBytes) > 0 {
 		bodyReader = bytes.NewReader(req.BodyBytes)
 	} else if req.Body != nil {
 		bodyReader = req.Body
+		if st != nil && len(req.FormFields) == 0 {
+			reqCap = &boundedCaptureBuffer{max: store.MaxStoredReqBody}
+			bodyReader = io.TeeReader(bodyReader, reqCap)
+		}
 	}
 
 	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, finalURL, bodyReader)
@@ -535,7 +612,7 @@ func (c *Client) doOnce(
 	if formContentType != "" {
 		httpReq.Header.Set("Content-Type", formContentType)
 	}
-	if req.BasicAuth != "" {
+	if req.BasicAuth != "" && !req.DigestAuth {
 		authVal := req.BasicAuth
 		if !strings.Contains(authVal, ":") {
 			authVal += ":"
@@ -550,6 +627,10 @@ func (c *Client) doOnce(
 			} else if pass == "" && len(user) >= 6 {
 				redactor.Register("BASIC_USER", user)
 			}
+		}
+	} else if req.BasicAuth != "" && req.DigestAuth && redactor != nil {
+		if _, pass, ok := strings.Cut(req.BasicAuth, ":"); ok && len(pass) >= 6 {
+			redactor.Register("DIGEST_PASS", pass)
 		}
 	}
 
@@ -572,6 +653,9 @@ func (c *Client) doOnce(
 		httpReq.Header.Set("Range", rv)
 	}
 
+	if req.BrowserProfile {
+		ApplyBrowserProfile(httpReq.Header, removed)
+	}
 	if httpReq.Header.Get("User-Agent") == "" && !removed["user-agent"] {
 		httpReq.Header.Set("User-Agent", "pulse/1.5")
 	} else if removed["user-agent"] && httpReq.Header.Get("User-Agent") == "" {
@@ -581,13 +665,70 @@ func (c *Client) doOnce(
 	if httpReq.Header.Get("Accept") == "" && !removed["accept"] {
 		httpReq.Header.Set("Accept", "*/*")
 	}
+	if httpReq.Header.Get("Accept-Encoding") == "" && !removed["accept-encoding"] && httpReq.Header.Get("Range") == "" && method != http.MethodHead {
+		httpReq.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	}
 
 	resp, err := hc.Do(httpReq)
 	if err != nil {
 		ce := classifyError(err, redactor)
 		return nil, 0, isRetryableError(ce), nil, nil, ce
 	}
+
+	// RFC 7616 HTTP Digest Auth challenge-response roundtrip when --digest is set.
+	if req.DigestAuth && req.BasicAuth != "" && resp.StatusCode == http.StatusUnauthorized {
+		targetURL := httpReq.URL
+		if resp.Request != nil && resp.Request.URL != nil {
+			targetURL = resp.Request.URL
+		}
+		// Never resend Digest credentials over plaintext if we started on HTTPS.
+		downgraded := httpReq.URL != nil && targetURL != nil &&
+			strings.EqualFold(httpReq.URL.Scheme, "https") && !strings.EqualFold(targetURL.Scheme, "https")
+		if !downgraded && targetURL != nil {
+			user, pass, _ := strings.Cut(req.BasicAuth, ":")
+			var authHdr string
+			for _, ch := range resp.Header.Values("WWW-Authenticate") {
+				if hdr, ok := BuildDigestAuthHeader(ch, method, targetURL.RequestURI(), user, pass); ok {
+					authHdr = hdr
+					break
+				}
+			}
+			if authHdr != "" {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
+				_ = resp.Body.Close()
+				var replayBody io.Reader
+				if len(req.BodyBytes) > 0 {
+					replayBody = bytes.NewReader(req.BodyBytes)
+				}
+				retryReq, rErr := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, targetURL.String(), replayBody)
+				if rErr != nil {
+					return nil, 0, false, nil, nil, &RequestError{Code: ErrInvalidURL, Err: rErr}
+				}
+				if httpReq.URL != nil && strings.EqualFold(targetURL.Host, httpReq.URL.Host) {
+					retryReq.Host = httpReq.Host
+				}
+				retryReq.Header = httpReq.Header.Clone()
+				retryReq.Header.Set("Authorization", authHdr)
+				if redactor != nil {
+					redactor.RegisterHeaderSecrets("Authorization", authHdr)
+				}
+				httpReq = retryReq
+				resp, err = hc.Do(httpReq)
+				if err != nil {
+					ce := classifyError(err, redactor)
+					return nil, 0, isRetryableError(ce), nil, nil, ce
+				}
+			}
+		}
+	}
 	defer resp.Body.Close()
+
+	if req.MaxFileSize > 0 && resp.ContentLength > req.MaxFileSize {
+		return nil, 0, false, nil, nil, &RequestError{
+			Code: ErrTransport,
+			Err:  fmt.Errorf("response size %d exceeds --max-filesize %d", resp.ContentLength, req.MaxFileSize),
+		}
+	}
 
 	// Retry on 408/429/502/503/504 ONLY if another attempt remains; on the final attempt
 	// return the real HTTP response so callers see the status, headers, and error body.
@@ -610,7 +751,7 @@ func (c *Client) doOnce(
 	if !resp.Uncompressed {
 		enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 		switch enc {
-		case "gzip":
+		case "gzip", "x-gzip":
 			br := bufio.NewReader(resp.Body)
 			if peek, pErr := br.Peek(2); pErr == nil && len(peek) == 2 && peek[0] == 0x1f && peek[1] == 0x8b {
 				if gz, gzErr := gzip.NewReader(br); gzErr == nil {
@@ -645,7 +786,25 @@ func (c *Client) doOnce(
 			} else {
 				respBody = br
 			}
+		case "br":
+			respBody = brotli.NewReader(resp.Body)
+			respHeaders.Del("Content-Encoding")
+		case "zstd":
+			if zr, zErr := zstd.NewReader(
+				resp.Body,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderLowmem(true),
+				zstd.WithDecoderMaxWindow(32<<20),
+				zstd.WithDecoderMaxMemory(64<<20),
+			); zErr == nil {
+				defer zr.Close()
+				respBody = zr
+				respHeaders.Del("Content-Encoding")
+			}
 		}
+	}
+	if req.LimitRateBytes > 0 {
+		respBody = newRateLimitReader(ctx, respBody, req.LimitRateBytes)
 	}
 
 	maxCap := req.MaxBodyBytes
@@ -657,6 +816,9 @@ func (c *Client) doOnce(
 			maxCap = DefaultMaxBodyCap
 		}
 	}
+	if req.MaxFileSize > 0 && req.MaxFileSize < maxCap {
+		maxCap = req.MaxFileSize
+	}
 	limReader := &countingLimitReader{r: respBody, limit: maxCap}
 
 	traceMu.Lock()
@@ -667,21 +829,42 @@ func (c *Client) doOnce(
 	traceInfo := &store.TraceInfo{
 		Proto:      resp.Proto,
 		RemoteAddr: snapRemote,
+		ReqHost:    httpReq.Host,
+	}
+	if traceInfo.ReqHost == "" && httpReq.URL != nil {
+		traceInfo.ReqHost = httpReq.URL.Host
+	}
+	if len(httpReq.Header) > 0 {
+		traceInfo.ReqHeaders = redactor.RedactHeaders(httpReq.Header)
 	}
 	if redirects != nil {
 		redirMu.Lock()
 		if len(*redirects) > 0 {
 			traceInfo.Redirects = append([]string(nil), (*redirects)...)
 		}
+		if redirDetails != nil && len(*redirDetails) > 0 {
+			traceInfo.RedirectDetails = append([]string(nil), (*redirDetails)...)
+		}
 		redirMu.Unlock()
 	}
 	if resp.TLS != nil {
 		traceInfo.TLSVersion = tlsVersionName(resp.TLS.Version)
+		traceInfo.TLSALPN = resp.TLS.NegotiatedProtocol
+		traceInfo.TLSCipher = tls.CipherSuiteName(resp.TLS.CipherSuite)
 		if len(resp.TLS.PeerCertificates) > 0 {
 			cert := resp.TLS.PeerCertificates[0]
 			traceInfo.TLSSubject = cert.Subject.CommonName
 			traceInfo.TLSIssuer = cert.Issuer.CommonName
 			traceInfo.TLSExpires = cert.NotAfter.UTC().Format("2006-01-02")
+			days := int(time.Until(cert.NotAfter).Hours() / 24)
+			traceInfo.TLSDaysLeft = &days
+			if len(cert.DNSNames) > 0 {
+				limit := len(cert.DNSNames)
+				if limit > 6 {
+					limit = 6
+				}
+				traceInfo.TLSSANs = append([]string(nil), cert.DNSNames[:limit]...)
+			}
 		}
 	}
 
@@ -708,8 +891,12 @@ func (c *Client) doOnce(
 		}
 	}
 	var storedReqBody string
-	if len(req.BodyBytes) > 0 && len(req.BodyBytes) <= store.MaxStoredReqBody && utf8.Valid(req.BodyBytes) && !bytes.ContainsRune(req.BodyBytes, 0) {
-		storedReqBody = redactor.RedactString(string(req.BodyBytes))
+	reqBodySrc := req.BodyBytes
+	if len(reqBodySrc) == 0 && reqCap != nil && !reqCap.exceeded && reqCap.buf.Len() > 0 {
+		reqBodySrc = reqCap.buf.Bytes()
+	}
+	if len(reqBodySrc) > 0 && len(reqBodySrc) <= store.MaxStoredReqBody && utf8.Valid(reqBodySrc) && !bytes.ContainsRune(reqBodySrc, 0) {
+		storedReqBody = redactor.RedactString(string(reqBodySrc))
 	}
 
 	meta := store.EntryMeta{
@@ -788,9 +975,18 @@ func (c *Client) doOnce(
 			return nil, 0, false, nil, nil, err
 		}
 	}
-	if _, copyErr := io.Copy(io.Discard, streamReader); copyErr != nil {
+	if !req.StopAfterConsumer {
+		if _, copyErr := io.Copy(io.Discard, streamReader); copyErr != nil {
+			cleanupOnErr()
+			return nil, 0, false, nil, nil, classifyError(copyErr, redactor)
+		}
+	}
+	if req.MaxFileSize > 0 && limReader.exceeded {
 		cleanupOnErr()
-		return nil, 0, false, nil, nil, classifyError(copyErr, redactor)
+		return nil, 0, false, nil, nil, &RequestError{
+			Code: ErrTransport,
+			Err:  fmt.Errorf("response body exceeded --max-filesize %d bytes", req.MaxFileSize),
+		}
 	}
 	if outFile != nil {
 		if outIsRegular {
@@ -915,7 +1111,7 @@ func matchesNoProxy(noProxy, host string) bool {
 
 func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 	needClone := req.Insecure || req.CertFile != "" || req.CACertFile != "" || req.ProxyURL != "" ||
-		req.NoProxy != "" || req.UnixSocket != "" || req.ForceHTTP1 || req.IPVersion != 0 ||
+		req.NoProxy != "" || req.UnixSocket != "" || req.ForceHTTP1 || req.HTTP2PriorKnowledge || req.IPVersion != 0 ||
 		req.DNSServer != "" || len(req.Resolve) > 0 || len(req.ConnectTo) > 0 ||
 		req.ConnectTimeout > 0 || req.Timeout > 10*time.Second || req.MinTLSVersion != 0 || req.MaxTLSVersion != 0
 	if !needClone {
@@ -923,7 +1119,11 @@ func (c *Client) buildTransport(req Request) (*http.Transport, error) {
 	}
 	tr := c.transport.Clone()
 
-	if req.ForceHTTP1 {
+	if req.HTTP2PriorKnowledge {
+		var p http.Protocols
+		p.SetUnencryptedHTTP2(true)
+		tr.Protocols = &p
+	} else if req.ForceHTTP1 {
 		tr.ForceAttemptHTTP2 = false
 		tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
 	}
@@ -1170,8 +1370,39 @@ func writeMultipartParts(mw *multipart.Writer, fields []FormField) error {
 	return nil
 }
 
+// boundedCaptureBuffer records up to max bytes from a streaming request body for replay metadata without buffering large uploads.
+type boundedCaptureBuffer struct {
+	buf      bytes.Buffer
+	max      int
+	exceeded bool
+}
+
+func (b *boundedCaptureBuffer) Write(p []byte) (int, error) {
+	if !b.exceeded {
+		if b.buf.Len()+len(p) > b.max {
+			b.exceeded = true
+			b.buf.Reset()
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+type boundedMultipartWriter struct {
+	buf bytes.Buffer
+	max int64
+}
+
+func (w *boundedMultipartWriter) Write(p []byte) (int, error) {
+	if int64(w.buf.Len())+int64(len(p)) > w.max {
+		return 0, fmt.Errorf("multipart body exceeds %d byte replay buffer limit; disable --retry/--digest for large uploads", w.max)
+	}
+	return w.buf.Write(p)
+}
+
 // streamMultipart streams multipart form-data via io.Pipe in O(1) RAM (no buffering huge files).
-func streamMultipart(fields []FormField) (io.Reader, string) {
+func streamMultipart(fields []FormField) (io.ReadCloser, string) {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	ct := mw.FormDataContentType()
@@ -1186,18 +1417,15 @@ func streamMultipart(fields []FormField) (io.Reader, string) {
 }
 
 func buildMultipartBuffered(fields []FormField, maxBytes int64) ([]byte, string, error) {
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
+	bw := &boundedMultipartWriter{max: maxBytes}
+	mw := multipart.NewWriter(bw)
 	if err := writeMultipartParts(mw, fields); err != nil {
 		return nil, "", err
 	}
 	if err := mw.Close(); err != nil {
 		return nil, "", err
 	}
-	if int64(buf.Len()) > maxBytes {
-		return nil, "", fmt.Errorf("multipart body exceeds %d byte retry buffer limit; disable --retry for large uploads", maxBytes)
-	}
-	return buf.Bytes(), mw.FormDataContentType(), nil
+	return bw.buf.Bytes(), mw.FormDataContentType(), nil
 }
 
 func parseRetryAfter(val string) time.Duration {
