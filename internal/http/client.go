@@ -657,7 +657,7 @@ func (c *Client) doOnce(
 		ApplyBrowserProfile(httpReq.Header, removed)
 	}
 	if httpReq.Header.Get("User-Agent") == "" && !removed["user-agent"] {
-		httpReq.Header.Set("User-Agent", "pulse/1.5")
+		httpReq.Header.Set("User-Agent", "pulse/1.6")
 	} else if removed["user-agent"] && httpReq.Header.Get("User-Agent") == "" {
 		// Prevent net/http from injecting "Go-http-client/1.1" when user explicitly suppressed User-Agent.
 		httpReq.Header["User-Agent"] = []string{""}
@@ -880,7 +880,7 @@ func (c *Client) doOnce(
 	if len(httpReq.Header) > 0 {
 		cloneReqH := httpReq.Header.Clone()
 		cloneReqH.Del("Accept-Encoding")
-		if cloneReqH.Get("User-Agent") == "pulse/1.5" {
+		if cloneReqH.Get("User-Agent") == "pulse/1.6" {
 			cloneReqH.Del("User-Agent")
 		}
 		if cloneReqH.Get("Accept") == "*/*" {

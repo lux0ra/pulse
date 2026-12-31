@@ -1,4 +1,4 @@
-VERSION ?= 1.5.1
+VERSION ?= 1.6.0
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 

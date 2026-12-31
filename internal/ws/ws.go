@@ -211,7 +211,7 @@ func Run(ctx context.Context, opts Options, redactor *security.Redactor) (*Resul
 	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Key: %s\r\n", wsKey)
 	reqBuf.WriteString("Sec-WebSocket-Version: 13\r\n")
 	if opts.Headers.Get("User-Agent") == "" {
-		reqBuf.WriteString("User-Agent: pulse/1.5\r\n")
+		reqBuf.WriteString("User-Agent: pulse/1.6\r\n")
 	}
 	if u.User != nil && opts.Headers.Get("Authorization") == "" {
 		pass, _ := u.User.Password()

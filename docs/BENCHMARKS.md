@@ -20,19 +20,19 @@ make bench
 
 ---
 
-## 2. Reference Results (`darwin/arm64`, Go 1.27, v1.5.0)
+## 2. Reference Results (`darwin/arm64`, Go 1.27, v1.6.0)
 
 ### Footprint & Speed
 
 | Metric | Pulse | `curl` (macOS system) | Target |
 |---|---:|---:|---:|
-| Binary Size | **10.25 MB** (`no_tui`: 8.81 MB) | 650 KB *(+ OS shared libs)* | ≤ 15 MB |
-| Startup (`--version`, median 25 runs) | **3.92 ms** | 4.44 ms | ≤ 20 ms |
-| End-to-End Localhost GET (median 25 runs) | **4.13 ms** | 4.81 ms | info |
-| Peak RSS (regular JSON, `--no-cache`) | **11.88 MB** | ~8–12 MB on HTTPS | ≤ 20 MB |
-| Peak RSS (regular JSON, default disk cache) | **12.08 MB** | — | ≤ 20 MB |
-| Peak RSS (64 MB streaming JSON, `--no-cache`) | **18.48 MB** | — | ≤ 35 MB |
-| Peak RSS (64 MB streaming JSON, default cache) | **18.88 MB** | — | ≤ 35 MB |
+| Binary Size | **11.08 MB** (`no_tui`: 9.63 MB) | 650 KB *(+ OS shared libs)* | ≤ 15 MB |
+| Startup (`--version`, median 25 runs) | **4.12 ms** | 4.40 ms | ≤ 20 ms |
+| End-to-End Localhost GET (median 25 runs) | **4.22 ms** | 4.85 ms | info |
+| Peak RSS (regular JSON, `--no-cache`) | **11.83 MB** | ~8–12 MB on HTTPS | ≤ 20 MB |
+| Peak RSS (regular JSON, default disk cache) | **12.31 MB** | — | ≤ 20 MB |
+| Peak RSS (64 MB streaming JSON, `--no-cache`) | **18.92 MB** | — | ≤ 35 MB |
+| Peak RSS (64 MB streaming JSON, default cache) | **18.67 MB** | — | ≤ 35 MB |
 
 ### Token Comparison Across 17 Scenarios (`curl -sS` body-only vs `pulse`)
 
@@ -75,9 +75,9 @@ make bench
 
 ### CLI vs MCP Session Overhead & Break-Even
 
-- **CLI (`pulse --help-agent`):** **306 tokens** one-time cheatsheet (`--help-agent=full`: 461 tokens); optimal for 1–2 ad-hoc shell calls.
-- **MCP (`tools/list`, default 6 core tools):** **1,008 tokens** loaded once per session (`--all-tools`, 8 tools: 1,147 tokens); optimal for multi-step sessions because it eliminates process spawn overhead, keeps HTTP/2 + TLS connections pooled, and avoids shell quoting errors.
-- **Break-even vs bare `curl -sS`:** **1 call** on a typical 100-item JSON API (saves ~8,422 tok/call, immediately paying off the 1,008-token MCP schema); on tiny `{"ok":true}` endpoints, bare `curl -sS` is cheaper unless caching or secret redaction is needed.
+- **CLI (`pulse --help-agent`):** **407 tokens** one-time cheatsheet (`--help-agent=full`: 600 tokens); optimal for 1–2 ad-hoc shell calls.
+- **MCP (`tools/list`, default 6 core tools):** **1,285 tokens** loaded once per session (`--all-tools`, 8 tools: 1,424 tokens); optimal for multi-step sessions because it eliminates process spawn overhead, keeps HTTP/2 + TLS connections pooled, and avoids shell quoting errors.
+- **Break-even vs bare `curl -sS`:** **1 call** on a typical 100-item JSON API (saves ~8,422 tok/call, immediately paying off the 1,285-token MCP schema); on tiny `{"ok":true}` endpoints, bare `curl -sS` is cheaper unless caching or secret redaction is needed.
 
 ---
 

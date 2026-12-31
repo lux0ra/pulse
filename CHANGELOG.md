@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.6.0 — 2026-12-31
+
+Full SPA extraction, native Brotli/Zstd decompression, deep `curl` debugging parity, and security hardening (11.08 MB static binary, 4.12 ms startup, −98.0% tokens vs `curl -sS`).
+
+### SPA & Modern Web Scraping
+- **Embedded SPA hydration extraction (`--spa` / `--extract [auto|next|nuxt|ld+json|schema|state|json]`, CLI & MCP):** extracts JSON payloads from Next.js Pages (`__NEXT_DATA__`), Next.js App Router RSC (`self.__next_f.push`), Nuxt 2/3 (`__NUXT_DATA__`, `window.__NUXT__`), Remix (`window.__remixContext` incl. `JSON.parse(...)`), SvelteKit (`data-sveltekit-fetched`), Redux/Apollo (`window.__INITIAL_STATE__`/`__PRELOADED_STATE__`/`__APOLLO_STATE__`), `application/ld+json`, and generic `application/json`, with pure-CSR framework/bundle/API diagnostics when no inline JSON exists. Composes directly with JSON `--pick`.
+- **Links, forms & browser profile (`--links [--internal|--external]`, `--forms`, `--browser` / `--profile chrome`):** deduplicated `text | href` link tables, form actions/methods with hidden/CSRF field previews, and realistic Chrome headers for scraping.
+
+### Native Compression & `curl` Debugging Parity
+- **Pure-Go Brotli (`br`), Zstd (`zstd`) & `x-gzip` (`internal/http`):** default `Accept-Encoding: gzip, deflate, br, zstd` with `CGO_ENABLED=0` static builds and bounded Zstd decoder memory/window caps against decompression OOM attacks.
+- **Expanded compact `-v` trace & `pulse cert` (`internal/http`, `internal/agent`, `cmd/pulse`):** `-v` now includes redacted request `Host`/headers, TLS version/ALPN/cipher/SANs/expiry countdown, and per-hop redirect details (`set-cookie`, `cache-control`); `pulse cert <host[:port]>` inspects TLS certificate chains in 5–8 compact lines.
+- **Request replay, auth, streams & config (`cmd/pulse`, `internal/http`, `internal/shrink`):**
+  - `pulse replay [@ref]` replays cached requests with header/body/URL override deduplication (and captures normal streaming POST/PUT/PATCH `ReqBody` in O(1) RAM).
+  - RFC 7616 `--digest` auth (multi-challenge `WWW-Authenticate` + HTTPS→HTTP downgrade guard), `--oauth2-bearer`, `--location-trusted`, `--post301`/`--post302`/`--post303`, `--http2-prior-knowledge` (h2c), `--max-filesize`, `--limit-rate`, `-K`/`--config` (including attached `-Kfile`), `-H @file` (with Windows drive-letter paths), and `--if-modified`/`--etag @ref`.
+  - Bounded live SSE/NDJSON streaming (`-N`/`--stream`, `--max-events`, `--wait`) with immediate `Peek(1)` fast-path so `<512B` live streams never stall.
+  - Offline inspection helpers: `inspect --lines`, `--head`, `--tail` (O(1) bounded memory), `--cookies` (secret-safe `Set-Cookie` attribute table wrapped in `<untrusted-body>`), exact `--count` across JSON/HTML/XML/links/forms, kind-aware `--pick` for `-o`/`--raw-body`/`--pretty`, and `pulse help <cmd>` / per-method `--help` examples.
+
+### Security & Hardening
+- **MCP `pulse_spec` sandbox & bounded reads:** confined local spec paths to cwd via `validateMCPOutputPath` (blocking `.envrc`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.docker`, `.kube`, `.pgpass`, etc.) and capped local spec reads at 16 MiB.
+- **Hardened formatting & networking:** ANSI stripping across `FormatSetCookies`, `FormatCertReport`, and `DNSResult.FormatCompact`; IPv6 fixes for `--connect-to` and `InspectCert`; bounded multipart replay buffer + pipe cleanup; benign env value preservation in MCP `loadEnvCached`.
+
 ## v1.5.1 — 2026-12-31
 
 Agent UX upgrades from real-world sessions (0 new dependencies, 10.49 MB binary, 3.88 ms startup).
