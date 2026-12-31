@@ -430,7 +430,8 @@ func TestMCPAuditNewToolsAndSandbox(t *testing.T) {
 	srv := NewServer("1.6.0-test", st)
 
 	// 1. pulse_spec blocks local paths outside cwd
-	for _, bad := range []string{"/etc/passwd", "../outside.yaml", ".env"} {
+	outsideSpec := filepath.Join(t.TempDir(), "outside.yaml")
+	for _, bad := range []string{outsideSpec, "../outside.yaml", ".env"} {
 		specArgs, _ := json.Marshal(map[string]any{"source": bad})
 		txt, isErr := srv.dispatchTool(context.Background(), "pulse_spec", specArgs)
 		if !isErr || !strings.Contains(txt, "sandbox") {
